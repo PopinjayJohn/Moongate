@@ -168,7 +168,7 @@ In the app, add a LAN-only printer with **Add printer → Direct (LAN/VPN)** - s
 - **`trusted_clients` must cover your phone.** The app talks to Moonraker directly, so the phone's subnet needs to be in Moonraker's `[authorization] trusted_clients`. Home WiFi and WireGuard's usual `10.x` range typically already are; **Tailscale's `100.64.0.0/10` usually is not** - add it or Moonraker answers 401 before Moongate ever runs.
 - **Give the Pi a fixed address.** The app stores the address a Direct printer was added with, so use a DHCP reservation (or static IP) - if the Pi's IP changes you'd have to re-add it.
 
-Direct-mode printers work fully offline, but skip everything cloud-backed: no print notifications, and away from home the app only reaches them through your own VPN.
+Direct-mode printers work fully offline, but skip everything cloud-backed: away from home the app only reaches them through your own VPN. Print notifications are polled over LAN/VPN — full on Android, foreground-only on iPhone (none in background).
 
 </details>
 
@@ -208,7 +208,7 @@ Moongate gives every printer a choice of two connections - and you can mix them 
 |---|---|---|
 | Setup | pair once with the QR / GATE code | pick **Direct** when the installer asks, add by QR or address |
 | Away from home | automatic - secure tunnel, zero config | through **your own VPN** (WireGuard, Tailscale) |
-| Print notifications | ✅ | ❌ (no cloud to send them) |
+| Print notifications | ✅ | Android full via LAN/VPN polling; iPhone foreground-only, none in background |
 | What touches the cloud | pairing, a heartbeat, short-lived tokens | **nothing - zero calls, ever** |
 | Needs internet | to pair and for the tunnel | **never - works fully offline** |
 | Best for | most people - it just works | VPN owners, isolated networks, zero-cloud setups |

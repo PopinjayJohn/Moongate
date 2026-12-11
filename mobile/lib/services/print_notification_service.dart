@@ -757,6 +757,8 @@ class _PrintTaskHandler extends TaskHandler {
         final id = r['id'] as String?;
         final raw = r['last_seen'] as String?;
         if (id == null || raw == null) continue;
+        // Direct (lanOnly) printers have no cloud row - never gate on them.
+        if (id.startsWith('lan-')) continue;
         final ts = DateTime.tryParse(raw);
         if (ts != null) next[id] = ts.toUtc();
       }
@@ -792,10 +794,9 @@ class _PrintTaskHandler extends TaskHandler {
   // ── Polling ───────────────────────────────────────────────────────────────
 
   Future<_Poll?> _poll(PrinterConfig p) async {
-    // Cloudless LAN-only printer: no cloud row exists, so minting a
-    // printer-access token here just 404s on every tick. Skip it outright -
-    // zero cloud calls. (LAN-side notification polling is a separate follow-up.)
-    if (p.lanOnly) return null;
+    // Cloudless LAN-only printer: no cloud row, no tunnel, no token mint - poll
+    // the stored LAN URL directly with zero cloud calls (see _pollLanOnly).
+    if (p.lanOnly) return _pollLanOnly(p);
 
     // Liveness gate (mirrors the dashboard): skip the token mint - an Edge call
     // - for a printer with positive evidence of being offline (stale cloud
@@ -869,6 +870,56 @@ class _PrintTaskHandler extends TaskHandler {
       );
     }
     return null; // genuinely unreachable → Offline
+  }
+
+  /// LAN-only poll for Direct (`lanOnly`) printers: the stored LAN URL with an
+  /// empty token (`isLan: true`, so no Authorization header), zero cloud calls
+  /// (no Supabase, no PrinterAccessCache, no tunnel). Mirrors the cloud _poll
+  /// tail: a /status miss falls back to a HEAD reachability probe plus
+  /// _fetchKlippyHealth, yielding a real 'shutdown' (drives the machine-error
+  /// alert), a synthetic 'waiting' placeholder (live: false - never drives
+  /// cards/alerts), or null (Offline).
+  Future<_Poll?> _pollLanOnly(PrinterConfig p) async {
+    final lanUrl = p.lanUrl;
+    if (lanUrl == null || lanUrl.isEmpty) return null; // Offline
+    final r = await _fetchStatus(p.id, lanUrl, '', true,
+        chamberSensor: p.chamberSensor);
+    if (r != null) return r;
+    // No /status answer. HEAD the LAN base only: any HTTP answer (even a 401
+    // / 502) proves the host is up; only a thrown error means unreachable.
+    try {
+      await http.head(Uri.parse(lanUrl)).timeout(const Duration(seconds: 4));
+    } catch (_) {
+      return null; // genuinely unreachable → Offline
+    }
+    // Reachable but silent: /server/info keeps answering when Klippy is shut
+    // down or disconnected, exactly when /status can't - a shutdown seen here
+    // is a REAL state and drives the machine-error alert.
+    final health =
+        await _fetchKlippyHealth(lanUrl, '', isLan: true);
+    if (health != null &&
+        (health.state == 'shutdown' || health.state == 'error')) {
+      return _Poll(
+        state: 'shutdown',
+        progress: 0,
+        printDurationSec: 0,
+        reason: health.reason,
+        hotend: 0,
+        hotendTarget: 0,
+        bed: 0,
+        bedTarget: 0,
+      );
+    }
+    return const _Poll(
+      state: 'waiting',
+      progress: 0,
+      printDurationSec: 0,
+      hotend: 0,
+      hotendTarget: 0,
+      bed: 0,
+      bedTarget: 0,
+      live: false,
+    );
   }
 
   /// HEAD the LAN and tunnel bases: ANY HTTP answer (even a 401 / 502) proves
