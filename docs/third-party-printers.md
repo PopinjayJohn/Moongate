@@ -225,10 +225,13 @@ If instead you address the printer by a Tailscale IP directly, that traffic
 comes from `100.64.0.0/10`, which stock configs do **not** trust - add that
 range to `trusted_clients` in the writable moonraker.conf.
 
+Print notifications ride the same connection: full on Android via LAN/VPN
+polling; on iPhone foreground-only, none in background.
+
 ## What you give up vs a Pi install
 
-- **No print notifications** - they're a cloud feature, and this is the
-  cloud-free mode.
+- **Print notifications are limited** - Android gets the full set via LAN/VPN
+  polling; iPhone is foreground-only, none in background.
 - **No one-tap plugin update** - these machines have no Moonraker
   update_manager. The app's amber update arrow still appears when a newer
   plugin exists (it's a version comparison), and since plugin 0.6.24 tapping
