@@ -647,7 +647,11 @@ int printerStatusRank(String state) => switch (state) {
       'printing' || 'heating' || 'paused' => 1,
       'standby' || 'complete' || 'cancelled' => 2,
       'waiting' || 'startup' || 'starting_up' || 'connecting' => 3,
-      'offline' => 4,
+      // The notification's synthetic 'shutdown' poll (unreachable Klippy, read
+      // via /server/info) ranks as offline everywhere - the dashboard never
+      // produces it (its poller emits offline instead), so this changes no
+      // existing path; it just makes the shared function truthful.
+      'offline' || 'shutdown' => 4,
       _ => 3,
     };
 
