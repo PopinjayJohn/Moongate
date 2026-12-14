@@ -886,6 +886,19 @@ class PrinterStatusService {
         await _supplementaryLightQuery(
             baseUrl, access.accessToken, lightObj, status, isLan: isLan);
       }
+      // Upcoming-pause awareness (Mainsail client.cfg SET_PAUSE_AT_LAYER /
+      // SET_PAUSE_NEXT_LAYER): the arms live on the `gcode_macro
+      // SET_PRINT_STATS_INFO` object, which the plugin's /status does not
+      // fold in - query it directly, like the light object above. Only while
+      // a print is running (the tile only shows the armed line then), so an
+      // idle printer costs no extra query per poll.
+      final psState =
+          (status['print_stats'] as Map<String, dynamic>?)?['state'] as String?;
+      if ((psState == 'printing' || psState == 'paused') &&
+          status['gcode_macro SET_PRINT_STATS_INFO'] == null) {
+        await _supplementaryPauseQuery(baseUrl, access.accessToken, status,
+            isLan: isLan);
+      }
 
       final stats = status['print_stats'] as Map<String, dynamic>? ?? {};
       if (stats['state'] == 'printing') {
@@ -1067,8 +1080,7 @@ class PrinterStatusService {
     } catch (_) {}
   }
 
-  /// Multi-toolhead supplement for a klipper-toolchanger: fetch the
-  /// `toolchanger` object (for the active tool) plus each mapped tool's extruder
+  /// Multi-toolhead supplement for a klipper-toolchanger: fetch the  /// `toolchanger` object (for the active tool) plus each mapped tool's extruder
   /// heater (for its live temp) in one query, folded into [status]. 'extruder'
   /// (T0) is already in the plugin /status but re-querying is harmless. Pi-
   /// direct, so no added Supabase Edge calls.
@@ -1148,6 +1160,31 @@ class PrinterStatusService {
           uri, accessToken,
           isLan: isLan,
           timeout: const Duration(seconds: 4));
+      if (response.statusCode == 200) {
+        final body = jsonDecode(response.body) as Map<String, dynamic>;
+        final s    = body['result']?['status'] as Map<String, dynamic>?;
+        final data = s?[object];
+        if (data != null) status[object] = data;
+      }
+    } catch (_) {}
+  }
+
+  /// Upcoming-pause supplement (Mainsail client.cfg mechanism): fetch the
+  /// `gcode_macro SET_PRINT_STATS_INFO` object - which carries the
+  /// `pause_at_layer` / `pause_next_layer` arms - and fold it into [status].
+  /// Pi-direct, no added Supabase Edge calls. Best-effort: a printer without
+  /// client.cfg (or any failure) simply leaves the object absent and the tile
+  /// shows no armed-pause line. See [parsePauseMacro].
+  Future<void> _supplementaryPauseQuery(String baseUrl, String accessToken,
+      Map<String, dynamic> status, {required bool isLan}) async {
+    const object = 'gcode_macro SET_PRINT_STATS_INFO';
+    try {
+      final encoded  = Uri.encodeComponent(object);
+      final uri      = Uri.parse('$baseUrl/printer/objects/query?$encoded');
+      final response = await _authedGet(
+          uri, accessToken,
+          isLan: isLan,
+          timeout: const Duration(seconds: 5));
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
         final s    = body['result']?['status'] as Map<String, dynamic>?;
@@ -1531,6 +1568,10 @@ class PrinterStatusService {
         : null;
     final layerInfo = printStats['info'] as Map<String, dynamic>?;
 
+    // Upcoming-pause arms (Mainsail client.cfg), folded in by
+    // _supplementaryPauseQuery while printing/paused. See parsePauseMacro.
+    final pause = parsePauseMacro(status['gcode_macro SET_PRINT_STATS_INFO']);
+
     return PrinterStatus(
       state:              state,
       progress:           progress,
@@ -1571,6 +1612,8 @@ class PrinterStatusService {
       homedAxes:        toolhead?['homed_axes'] as String?,
       currentLayer:     (layerInfo?['current_layer'] as num?)?.toInt(),
       totalLayer:       (layerInfo?['total_layer']   as num?)?.toInt(),
+      pauseAtLayer:     pause.atLayer,
+      pauseNextLayer:   pause.nextLayer,
     );
   }
 }

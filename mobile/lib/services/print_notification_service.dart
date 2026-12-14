@@ -333,9 +333,18 @@ class _PrintTaskHandler extends TaskHandler {
   // re-read each tick like _fields.
   bool _finishedAlert = false;
   MilestoneMode _milestones = MilestoneMode.off;
+  // Pause heads-up: how many layers before an armed upcoming pause to buzz
+  // (0 = off), re-read each tick like the rest.
+  int _pauseHeadsUp = 0;
   // Last milestone index alerted (or baselined) per printer for its CURRENT
   // print - see _maybeFireMilestone. Cleared when the print ends.
   final Map<String, int> _lastMilestone = {};
+  // Last layers-to-go to an armed upcoming pause, per printer - the window
+  // baseline for the pause heads-up alert (see _maybeFirePauseHeadsUp). Null
+  // (absent) = no armed sighting baselined yet: the first sighting after the
+  // service starts, or after a disarm, only records. Cleared when the arm
+  // goes away, the print ends, or the pause itself lands.
+  final Map<String, int> _lastPauseToGo = {};
   // The current print's thumbnail per printer, tagged with its filename, for
   // the big-picture finished / milestone alerts. Null bytes = the file has no
   // embedded thumbnail (looked up once, not retried). See _fetchThumb.
@@ -490,6 +499,8 @@ class _PrintTaskHandler extends TaskHandler {
       _finishedAlert = prefs.getBool(kNotifFinishedAlertKey) ?? false;
       _milestones =
           MilestoneMode.fromPref(prefs.getString(kNotifMilestonesKey));
+      _pauseHeadsUp =
+          (prefs.getInt(kNotifPauseHeadsUpKey) ?? 0).clamp(0, 10);
       // Mirror the dashboard's "Auto-arrange by status" toggle (same key +
       // default as autoArrangeProvider): ON floats active prints to the top by
       // live status; OFF keeps the user's saved manual order so the roster
@@ -524,6 +535,7 @@ class _PrintTaskHandler extends TaskHandler {
         if (s != null && s.live) {
           await _maybeFireEventAlerts(p, s);
           await _maybeFireHeatSoak(p, s);
+          await _maybeFirePauseHeadsUp(p, s);
           await _updateCardFor(p, s, postedDoneThisTick);
         }
 
@@ -1092,6 +1104,21 @@ class _PrintTaskHandler extends TaskHandler {
         }
       }
 
+      // Upcoming-pause awareness (Mainsail client.cfg SET_PAUSE_AT_LAYER /
+      // SET_PAUSE_NEXT_LAYER): the arms live on the `gcode_macro
+      // SET_PRINT_STATS_INFO` object. Best-effort, only while a print is
+      // running - any failure (or a printer without client.cfg) leaves pause
+      // info absent and nothing shows. Same header rule as the other
+      // supplements (LAN header-less, tunnel Bearer), so Direct (lanOnly)
+      // printers are covered by this same path.
+      int? pauseAt;
+      var pauseNext = false;
+      if (state == 'printing' || state == 'paused') {
+        final pause = await _fetchPauseInfo(base, token, isLan: isLan);
+        pauseAt = pause.atLayer;
+        pauseNext = pause.nextLayer;
+      }
+
       return _Poll(
         state:            state,
         progress:         progress,
@@ -1114,6 +1141,8 @@ class _PrintTaskHandler extends TaskHandler {
         toolheads:        toolheads,
         currentLayer:     (layerInfo?['current_layer'] as num?)?.toInt(),
         totalLayer:       (layerInfo?['total_layer']   as num?)?.toInt(),
+        pauseAtLayer:     pauseAt,
+        pauseNextLayer:   pauseNext,
       );
     } catch (_) {
       return null;
@@ -1317,6 +1346,30 @@ class _PrintTaskHandler extends TaskHandler {
     }
   }
 
+  /// Best-effort read of the SET_PRINT_STATS_INFO macro's upcoming-pause arms
+  /// (`pause_at_layer {enable, layer}` / `pause_next_layer {enable}`), for the
+  /// Mainsail client.cfg SET_PAUSE_AT_LAYER / SET_PAUSE_NEXT_LAYER mechanism.
+  /// Same header rule as the other supplements (LAN header-less, tunnel
+  /// Bearer). Absent macro (no client.cfg) or any failure → disarmed, so
+  /// nothing shows. See [parsePauseMacro].
+  Future<({int? atLayer, bool nextLayer})> _fetchPauseInfo(
+      String base, String token,
+      {required bool isLan}) async {
+    try {
+      final query = Uri.encodeComponent('gcode_macro SET_PRINT_STATS_INFO');
+      final uri = Uri.parse('$base/printer/objects/query?$query');
+      final resp = await http
+          .get(uri, headers: isLan ? null : {'Authorization': 'Bearer $token'})
+          .timeout(const Duration(seconds: 5));
+      if (resp.statusCode != 200) return (atLayer: null, nextLayer: false);
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final status = body['result']?['status'] as Map<String, dynamic>?;
+      return parsePauseMacro(status?['gcode_macro SET_PRINT_STATS_INFO']);
+    } catch (_) {
+      return (atLayer: null, nextLayer: false);
+    }
+  }
+
   // ── Formatting ──────────────────────────────────────────────────────────────
 
   /// True while a heater is still ramping to a set target and we should show a
@@ -1392,8 +1445,24 @@ class _PrintTaskHandler extends TaskHandler {
         return '$kNotifHotendMarker${s.hotend.round()}°';
       case NotifField.bed:
         return '$kNotifBedMarker${s.bed.round()}°';
+      case NotifField.layer:
+        // Factual, not estimated - shown whenever the slicer reports layers,
+        // even below the 2% estimate threshold that withholds remaining/ETA.
+        if (s.currentLayer == null || (s.totalLayer ?? 0) <= 0) return null;
+        return _l.singleLayer(s.currentLayer!, s.totalLayer!);
     }
   }
+
+  /// The armed upcoming-pause segment (Mainsail client.cfg mechanism), or null
+  /// when no pause is armed. Silent - the actual pause already alerts via the
+  /// existing paused paths. See [pauseArmedSegment].
+  String? _pauseSegment(_Poll s) => pauseArmedSegment(
+        pauseAtLayer:  s.pauseAtLayer,
+        pauseNextLayer: s.pauseNextLayer,
+        currentLayer:  s.currentLayer,
+        totalLayer:    s.totalLayer,
+        singleLayer:   _l.singleLayer,
+      );
 
   /// Status emoji used as the line / summary prefix.
   String _emoji(_Poll? s) {
@@ -1494,6 +1563,7 @@ class _PrintTaskHandler extends TaskHandler {
         // watched complete, never for a re-observed terminal state.
         if (cur == 'complete' && _finishedAlert) await _postFinishedAlert(p, s);
         _lastMilestone.remove(p.id);
+        _lastPauseToGo.remove(p.id);
       }
     } else {
       // standby / idle / starting up: the printer is free. Clear any card we
@@ -1504,6 +1574,7 @@ class _PrintTaskHandler extends TaskHandler {
         _cardPhase[p.id] = _CardPhase.none;
         _cardStartedAt.remove(p.id);
         _lastMilestone.remove(p.id);
+        _lastPauseToGo.remove(p.id);
         _thumbs.remove(p.id);
       }
     }
@@ -1620,13 +1691,19 @@ class _PrintTaskHandler extends TaskHandler {
   }
 
   /// The card's text for a running / paused print: the user-chosen detail
-  /// segments (progress / remaining / finish-time / temps). Below 2% progress
-  /// the time/progress segments are withheld (Klipper's early estimates are
-  /// wild), but the card still reads "Printing started" plus live heat: the
-  /// ramp ("25→210°") while warming, else the enabled temperature fields - so
-  /// it never looks stalled between the start alert and the first estimate.
+  /// segments (progress / remaining / finish-time / temps / layer). Below 2%
+  /// progress the time/progress segments are withheld (Klipper's early estimates
+  /// are wild), but the card still reads "Printing started" plus live heat: the
+  /// ramp ("25→210°") while warming, else the enabled temperature fields - so it
+  /// never looks stalled between the start alert and the first estimate. The
+  /// layer segment is factual rather than estimated, so it shows below 2% too
+  /// whenever the slicer reports layers. An armed upcoming pause (Mainsail
+  /// client.cfg mechanism) appends its own silent segment whenever armed - the
+  /// actual pause already alerts via the existing paths.
   String _cardBody(_Poll s) {
     final segs = _enabledSegments(s);
+    final pause = _pauseSegment(s);
+    if (pause != null) segs.add(pause);
     if (s.state == 'paused') {
       return segs.isEmpty
           ? _l.printStatusPaused
@@ -1635,7 +1712,13 @@ class _PrintTaskHandler extends TaskHandler {
     // printing
     if (s.progress < 0.02) {
       final heat = _warming(s) ? _heatingSegs(s) : _tempSegments(s);
-      return [_l.printNotifStarted, ...heat].join(' · ');
+      final early = [...heat];
+      if (_fields.enabled.contains(NotifField.layer)) {
+        final layer = _fieldSegment(NotifField.layer, s);
+        if (layer != null) early.add(layer);
+      }
+      if (pause != null) early.add(pause);
+      return [_l.printNotifStarted, ...early].join(' · ');
     }
     return segs.isEmpty ? _l.printStatusPrinting : segs.join(' · ');
   }
@@ -1751,6 +1834,70 @@ class _PrintTaskHandler extends TaskHandler {
       detail.isEmpty ? base : '$base: $detail',
       const NotificationDetails(android: android),
     );
+  }
+
+  /// Fire the pause heads-up: one loud alert N layers before an armed upcoming
+  /// pause (Mainsail client.cfg mechanism), on the Printer-alerts channel via
+  /// [_postEventAlert] - the printer's name as the title, the armed-pause
+  /// segment (already localised, no new l10n keys) as the body.
+  ///
+  /// Only live polls reach here (offline ticks leave the baseline untouched,
+  /// like the event alerts). The window state lives in [_lastPauseToGo]:
+  ///   • disarmed, terminal (complete / cancelled / error), or actually paused
+  ///     → clear the baseline. The pause itself already buzzes via the paused
+  ///     path, and a re-armed pause must alert again (disarm-then-rearm).
+  ///   • first armed sighting (no baseline - service start, or a fresh arm) →
+  ///     record silently, EXCEPT a `pause_next_layer` arm: it is ≤1 layer away
+  ///     by definition, so it alerts at once (unless the setting is off).
+  ///   • otherwise fire once on ENTERING the window
+  ///     (`prevToGo > N && nowToGo <= N && nowToGo > 0`); `toGo <= 0` never
+  ///     fires here. A `pause_at_layer` arm with no layer numbers yet can't
+  ///     count down, so it only records.
+  Future<void> _maybeFirePauseHeadsUp(PrinterConfig p, _Poll s) async {
+    final armed =
+        s.pauseAtLayer != null || s.pauseNextLayer;
+    final terminal = s.state == 'complete' ||
+        s.state == 'cancelled' ||
+        s.state == 'error';
+    if (!armed || terminal || s.state == 'paused') {
+      _lastPauseToGo.remove(p.id);
+      return;
+    }
+    if (_pauseHeadsUp <= 0) {
+      _lastPauseToGo.remove(p.id);
+      return;
+    }
+    // Layers to go: a pause_next_layer arm is one layer away by definition; a
+    // pause_at_layer arm needs the slicer's current layer to count down.
+    final int? nowToGo;
+    if (s.pauseNextLayer) {
+      nowToGo = 1;
+    } else if (s.currentLayer != null) {
+      nowToGo = s.pauseAtLayer! - s.currentLayer!;
+    } else {
+      return; // armed, but no numbers to judge - record nothing, fire nothing
+    }
+    final prevToGo = _lastPauseToGo[p.id];
+    _lastPauseToGo[p.id] = nowToGo;
+    if (prevToGo == null) {
+      // First sighting baselines silently (restart rule) - unless this is a
+      // pause_next_layer arm, which fires on its first armed sighting.
+      if (s.pauseNextLayer) await _postPauseHeadsUp(p, s);
+      return;
+    }
+    if (nowToGo > 0 &&
+        prevToGo > _pauseHeadsUp &&
+        nowToGo <= _pauseHeadsUp) {
+      await _postPauseHeadsUp(p, s);
+    }
+  }
+
+  /// Post one pause heads-up alert, or nothing when the armed segment can't be
+  /// built (not armed - defensive; the caller only fires while armed).
+  Future<void> _postPauseHeadsUp(PrinterConfig p, _Poll s) async {
+    final seg = _pauseSegment(s);
+    if (seg == null) return;
+    await _postEventAlert(p, seg, '');
   }
 
   // ── Finished + milestone alerts (v0.9.79) ───────────────────────────────────
@@ -2064,6 +2211,12 @@ class _Poll {
   final int? currentLayer;
   final int? totalLayer;
 
+  /// Upcoming-pause arms (Mainsail client.cfg SET_PAUSE_AT_LAYER /
+  /// SET_PAUSE_NEXT_LAYER), from the `gcode_macro SET_PRINT_STATS_INFO`
+  /// object. Null / false when absent or disarmed. See [parsePauseMacro].
+  final int? pauseAtLayer;
+  final bool pauseNextLayer;
+
   /// True when this came from a real /status read (a genuine Klipper state).
   /// False for the synthesized "reachable but /status didn't answer" Idle
   /// placeholder - those must never drive a state-change alert (see _tick).
@@ -2088,6 +2241,8 @@ class _Poll {
     this.toolheads = const [],
     this.currentLayer,
     this.totalLayer,
+    this.pauseAtLayer,
+    this.pauseNextLayer = false,
     this.live = true,
   });
 

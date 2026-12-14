@@ -636,6 +636,27 @@ class _PrinterTileState extends ConsumerState<PrinterTile>
 
     final op = widget.tileOpacity;
 
+    // Layer progress + an armed upcoming pause (Mainsail client.cfg
+    // mechanism), shown under the filename while printing/paused. Same
+    // currentLayer != null && totalLayer > 0 guard as the single-printer job
+    // card; both lines stay silent (no alerts - the actual pause already
+    // alerts). A pause_next_layer with no layer numbers yet still shows its
+    // bare ⏸ (it fires regardless of layer numbers).
+    final String? layerLine = _status.isPrinting &&
+            _status.currentLayer != null &&
+            (_status.totalLayer ?? 0) > 0
+        ? l.singleLayer(_status.currentLayer!, _status.totalLayer!)
+        : null;
+    final String? pauseLine = _status.isPrinting
+        ? pauseArmedSegment(
+            pauseAtLayer: _status.pauseAtLayer,
+            pauseNextLayer: _status.pauseNextLayer,
+            currentLayer: _status.currentLayer,
+            totalLayer: _status.totalLayer,
+            singleLayer: l.singleLayer,
+          )
+        : null;
+
     // Webcam hidden for this printer → render the compact, band-only tile that
     // the masonry grid packs tightly beneath the full tiles (no camera square).
     if (widget.printer.hideWebcam) {
@@ -955,6 +976,28 @@ class _PrinterTileState extends ConsumerState<PrinterTile>
                       child: Text(
                         _status.filename!,
                         style: theme.textTheme.bodySmall,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  if (layerLine != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        layerLine,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  if (pauseLine != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        pauseLine,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),

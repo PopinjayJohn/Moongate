@@ -167,6 +167,11 @@ class _FieldRow extends StatelessWidget {
         NotifField.eta => l.notifFieldEta,
         NotifField.hotend => l.notifFieldHotend,
         NotifField.bed => l.notifFieldBed,
+        // No generated getter yet (no Flutter toolchain here to run gen-l10n):
+        // app_en.arb `notifFieldLayer` is added - wire `l.notifFieldLayer`
+        // after regen + translations. Hardcoded English meanwhile, matching
+        // the (already hardcoded) example strings in notifFieldExample.
+        NotifField.layer => 'Layer',
       };
 }
 
@@ -182,6 +187,7 @@ class _WatchAlertsSection extends ConsumerWidget {
     final cs       = Theme.of(context).colorScheme;
     final finished = ref.watch(notifFinishedAlertProvider);
     final mode     = ref.watch(notifMilestonesProvider);
+    final headsUp  = ref.watch(pauseHeadsUpProvider);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -222,6 +228,28 @@ class _WatchAlertsSection extends ConsumerWidget {
             onChanged: (m) async {
               if (m == null) return;
               await ref.read(notifMilestonesProvider.notifier).set(m);
+              PrintNotificationService.instance.refreshNow();
+            },
+          ),
+        ),
+        // No generated getters yet (no Flutter toolchain here to run gen-l10n):
+        // hardcoded English meanwhile, matching the layer row above. The 'Off'
+        // item reuses the localised milestone-off string.
+        ListTile(
+          title:    const Text('Pause heads-up'),
+          subtitle: const Text('Buzz this many layers before an armed pause, '
+              'so you reach the printer in time.'),
+          trailing: DropdownButton<int>(
+            value: headsUp,
+            underline: const SizedBox.shrink(),
+            items: [
+              for (var i = 0; i <= 10; i++)
+                DropdownMenuItem(
+                    value: i, child: Text(i == 0 ? l.notifMilestoneOff : '$i')),
+            ],
+            onChanged: (i) async {
+              if (i == null) return;
+              await ref.read(pauseHeadsUpProvider.notifier).set(i);
               PrintNotificationService.instance.refreshNow();
             },
           ),

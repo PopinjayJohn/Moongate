@@ -1064,6 +1064,14 @@ class PrinterStatus {
   final int? currentLayer;
   final int? totalLayer;
 
+  /// Upcoming-pause awareness (Mainsail client.cfg SET_PAUSE_AT_LAYER /
+  /// SET_PAUSE_NEXT_LAYER): the armed `pause_at_layer.layer` (only when
+  /// enabled AND valid) and whether `pause_next_layer` is armed. Re-derived
+  /// every poll; absent macro (no client.cfg) or any failure → disarmed.
+  /// See [parsePauseMacro] / [pauseArmedSegment].
+  final int? pauseAtLayer;
+  final bool pauseNextLayer;
+
   const PrinterStatus({
     required this.state,
     required this.progress,
@@ -1103,6 +1111,8 @@ class PrinterStatus {
     this.homedAxes,
     this.currentLayer,
     this.totalLayer,
+    this.pauseAtLayer,
+    this.pauseNextLayer = false,
   });
 
   bool get isPrinting => state == 'printing' || state == 'paused';
@@ -1150,6 +1160,8 @@ class PrinterStatus {
     String? homedAxes,
     int? currentLayer,
     int? totalLayer,
+    int? pauseAtLayer,
+    bool? pauseNextLayer,
   }) {
     return PrinterStatus(
       state:            state ?? this.state,
@@ -1190,6 +1202,8 @@ class PrinterStatus {
       homedAxes:    homedAxes ?? this.homedAxes,
       currentLayer: currentLayer ?? this.currentLayer,
       totalLayer:   totalLayer ?? this.totalLayer,
+      pauseAtLayer: pauseAtLayer ?? this.pauseAtLayer,
+      pauseNextLayer: pauseNextLayer ?? this.pauseNextLayer,
     );
   }
 
@@ -1225,4 +1239,64 @@ class PrinterStatus {
     bedTarget: 0,
     connection: PrinterConnection.offline,
   );
+}
+
+// ── Upcoming-pause awareness (Mainsail client.cfg mechanism) ─────────────────
+// See docs/design/layer-notifications-plan.md §2B. `SET_PAUSE_AT_LAYER` /
+// `SET_PAUSE_NEXT_LAYER` arm `pause_at_layer {enable, layer, call}` /
+// `pause_next_layer {enable, call}` variables on the
+// `gcode_macro SET_PRINT_STATS_INFO` object, which Klipper exposes via
+// `printer/objects/query`. Pure + UI-free so both the dashboard poller and the
+// background notification isolate can share them.
+
+/// Parse the `gcode_macro SET_PRINT_STATS_INFO` object's pause arms into an
+/// effective target: `pause_at_layer` counts only when enabled AND carrying a
+/// valid layer; `pause_next_layer` is a bare boolean. Absent macro (no
+/// client.cfg), wrong shapes, failures → disarmed. `CANCEL_PRINT` clears both
+/// arms, so no stale-arm handling is needed - each poll re-derives.
+({int? atLayer, bool nextLayer}) parsePauseMacro(Object? macro) {
+  int? atLayer;
+  var nextLayer = false;
+  final m = macro is Map ? macro : null;
+  final atRaw = m?['pause_at_layer'];
+  if (atRaw is Map) {
+    final enable = atRaw['enable'] == true || atRaw['enable'] == 1;
+    final layer = (atRaw['layer'] as num?)?.toInt();
+    if (enable && layer != null && layer > 0) atLayer = layer;
+  }
+  final nextRaw = m?['pause_next_layer'];
+  if (nextRaw is Map) {
+    nextLayer = nextRaw['enable'] == true || nextRaw['enable'] == 1;
+  }
+  return (atLayer: atLayer, nextLayer: nextLayer);
+}
+
+/// The armed-pause segment for the notification card, the dashboard tile and
+/// the single-printer job card - silent by design (the actual pause already
+/// alerts via the existing paused paths).
+///
+/// Built ONLY from the already-localised [singleLayer] string plus the ⏸
+/// marker and plain numbers, so no new l10n keys are needed: e.g.
+/// `⏸ Layer 30 / 48 (18)` - target first, then the layers-to-go countdown in
+/// parens. The countdown appears only when the current layer is known and the
+/// target is still ahead; an armed-but-passed layer shows just the target,
+/// never a negative number. A `pause_next_layer` with no layer numbers yet
+/// still shows a bare ⏸ (it fires regardless of layer numbers). Null when no
+/// pause is armed.
+String? pauseArmedSegment({
+  int? pauseAtLayer,
+  bool pauseNextLayer = false,
+  int? currentLayer,
+  int? totalLayer,
+  required String Function(int current, int total) singleLayer,
+}) {
+  final hasAt = pauseAtLayer != null && pauseAtLayer > 0;
+  if (!hasAt && !pauseNextLayer) return null;
+  final target =
+      hasAt ? pauseAtLayer! : (currentLayer != null ? currentLayer + 1 : null);
+  if (target == null) return '⏸';
+  final targetText =
+      (totalLayer ?? 0) > 0 ? singleLayer(target, totalLayer!) : '$target';
+  final toGo = currentLayer == null ? 0 : target - currentLayer;
+  return toGo > 0 ? '⏸ $targetText ($toGo)' : '⏸ $targetText';
 }

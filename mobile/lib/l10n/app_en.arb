@@ -1126,6 +1126,8 @@
   "@notifFieldHotend": {"description": "Notification field name: the hotend/nozzle temperature."},
   "notifFieldBed": "Bed temp",
   "@notifFieldBed": {"description": "Notification field name: the heated bed temperature."},
+  "notifFieldLayer": "Layer",
+  "@notifFieldLayer": {"description": "Notification field name: the print's current layer (e.g. Layer 12 / 48). Follow-up: run gen-l10n and translate to the other locales, then wire l.notifFieldLayer in notification_content_screen.dart."},
   "printAlertReady": "Printer ready",
   "@printAlertReady": {"description": "Pop-up alert when a printer recovers to ready after an error (e.g. a firmware restart)."},
   "printAlertPaused": "Print paused",

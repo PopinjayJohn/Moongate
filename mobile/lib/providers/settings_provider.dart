@@ -918,6 +918,30 @@ final notifMilestonesProvider =
     NotifierProvider<NotifMilestonesNotifier, MilestoneMode>(
         NotifMilestonesNotifier.new);
 
+/// Pause heads-up (follow-up): how many layers before an armed upcoming pause
+/// (Mainsail client.cfg mechanism) the app buzzes, so the user reaches the
+/// printer in time. 0 = off (the default, like the other opt-in alerts);
+/// clamped to 0..10. Travels in backups. The background isolate reads the same
+/// pref directly, so the switch and the service stay in step.
+class PauseHeadsUpNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  Future<void> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    state = (prefs.getInt(kNotifPauseHeadsUpKey) ?? 0).clamp(0, 10);
+  }
+
+  Future<void> set(int layers) async {
+    state = layers.clamp(0, 10);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(kNotifPauseHeadsUpKey, state);
+  }
+}
+
+final pauseHeadsUpProvider =
+    NotifierProvider<PauseHeadsUpNotifier, int>(PauseHeadsUpNotifier.new);
+
 // ---------------------------------------------------------------------------
 // App lock  (optional biometric / PIN gate on launch)
 // ---------------------------------------------------------------------------

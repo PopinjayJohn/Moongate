@@ -5,7 +5,7 @@
 // and NOT part of this list.
 
 /// One toggleable + reorderable piece of the notification line.
-enum NotifField { progress, remaining, eta, hotend, bed }
+enum NotifField { progress, remaining, eta, hotend, bed, layer }
 
 /// SharedPreferences keys. Stored as two comma-joined strings (not StringLists)
 /// so the values also ride the scalar-only settings backup (SettingsBackup) and
@@ -80,6 +80,12 @@ const String kNotifFinishedAlertKey = 'notif_finished_alert';
 /// live card). Stored as a [MilestoneMode] name; unset = off. Rides the backup.
 const String kNotifMilestonesKey = 'notif_milestones';
 
+/// Pause heads-up (layers before an armed upcoming pause to buzz, 0 = off).
+/// Read by the switch (pauseHeadsUpProvider) and the background isolate, which
+/// fires once on entering the window via the loud Printer-alerts channel.
+/// Rides the settings backup.
+const String kNotifPauseHeadsUpKey = 'notif_pause_heads_up';
+
 /// How often a running print posts a progress-milestone alert.
 enum MilestoneMode {
   off,
@@ -121,6 +127,7 @@ class NotifFieldsConfig {
     NotifField.eta,
     NotifField.hotend,
     NotifField.bed,
+    NotifField.layer,
   ];
 
   /// All fields, all enabled.
@@ -183,4 +190,5 @@ String notifFieldExample(NotifField f) => switch (f) {
       NotifField.eta => '${kNotifEtaMarker}1:20',
       NotifField.hotend => '${kNotifHotendMarker}210°',
       NotifField.bed => '${kNotifBedMarker}60°',
+      NotifField.layer => 'Layer 12 / 48',
     };

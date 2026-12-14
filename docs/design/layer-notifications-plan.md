@@ -80,7 +80,26 @@ wrapping `SET_PRINT_STATS_INFO`), Android + always-on VPN, Direct mode.
    LAYER=n` → armed line + countdown; actual pause → existing paused alert;
    `CANCEL_PRINT` → arm line clears; printer without `client.cfg` → nothing new.
 
-## 5. Open questions
+## 6. Pause heads-up setting (follow-up request)
+
+Notify N layers before the armed pause, so the user reaches the printer in time.
+
+* Setting: int `notif_pause_heads_up` (0 = off, **default 0** like the other opt-in
+  alerts; range 0..10), new `PauseHeadsUpNotifier` in `settings_provider.dart`,
+  row on the Notification content screen, key added to the `SettingsBackup`
+  allow-list (CI's `settings_backup_completeness_test` enforces this).
+* Isolate reads it per tick like the other notif prefs. Per-printer window state
+  (new map beside `_lastMilestone`): fire once on **entering** the window
+  (`prevToGo > N && nowToGo <= N && nowToGo > 0`) on the loud Printer-alerts
+  channel; first sighting baselines silently (restart rule, same as event alerts);
+  clear on arm-gone / terminal state / actual pause. `toGo <= 0` never fires here.
+* `pause_next_layer` arm: fires immediately when first seen armed (it *is* ≤1 away
+  by definition) unless N == 0; still once per arm, still baselined on restart.
+* Body reuses the armed-segment string (localised already); no new l10n keys.
+* Tests: off-never-fires, window-entry edge, once-per-arm, restart baseline,
+  disarm-then-rearm re-alerts, passed-layer silence.
+
+## 7. Open questions
 
 * Loud alert when the pause is N layers away (v1.1), or is the armed line enough?
 * iOS push for "pause armed" via plugin watcher mapping (needs plugin + send-push
