@@ -54,6 +54,7 @@ class SettingsBackup {
     'notif_active_only':           _Kind.boolean,
     'notif_finished_alert':        _Kind.boolean,
     'notif_milestones':            _Kind.string,
+    'notif_pause_heads_up':        _Kind.integer,
     'app_locale':                  _Kind.string,
     'show_camera_config_icons':    _Kind.boolean,
     'show_dashboard_buttons':      _Kind.boolean,

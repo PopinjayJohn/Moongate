@@ -715,6 +715,18 @@ class _SinglePrinterViewState extends ConsumerState<SinglePrinterView>
       final layers = s.currentLayer != null && (s.totalLayer ?? 0) > 0
           ? l.singleLayer(s.currentLayer!, s.totalLayer!)
           : null;
+      // Armed upcoming pause (Mainsail client.cfg mechanism) - silent line
+      // (the actual pause already alerts via the existing paths). Shows the
+      // target plus a layers-to-go countdown; an armed-but-passed layer shows
+      // just the target, never a negative countdown. A pause_next_layer with
+      // no layer numbers yet still shows its bare ⏸.
+      final pauseLine = pauseArmedSegment(
+        pauseAtLayer: s.pauseAtLayer,
+        pauseNextLayer: s.pauseNextLayer,
+        currentLayer: s.currentLayer,
+        totalLayer: s.totalLayer,
+        singleLayer: l.singleLayer,
+      );
       final stopColor = _stopConfirmPending ? Colors.red : Colors.redAccent;
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -749,6 +761,11 @@ class _SinglePrinterViewState extends ConsumerState<SinglePrinterView>
           if (layers != null) ...[
             const SizedBox(height: 6),
             Text(layers,
+                style: theme.textTheme.bodySmall?.copyWith(color: muted)),
+          ],
+          if (pauseLine != null) ...[
+            const SizedBox(height: 6),
+            Text(pauseLine,
                 style: theme.textTheme.bodySmall?.copyWith(color: muted)),
           ],
           const SizedBox(height: 12),
