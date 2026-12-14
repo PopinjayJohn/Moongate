@@ -113,9 +113,9 @@ Map<String, dynamic>? macroVarsFromQuery(Object? decodedBody) {
 int? parseArmedPauseAtLayer(Object? macroVars) {
   try {
     if (macroVars is! Map) return null;
-    final raw = (macroVars as Map)['pause_at_layer'];
+    final raw = macroVars['pause_at_layer'];
     if (raw is! Map) return null;
-    if ((raw as Map)['enable'] != true) return null;
+    if (raw['enable'] != true) return null;
     final n = ((raw)['layer'] as num?)?.toInt();
     if (n == null || n <= 0) return null;
     return n;
@@ -128,9 +128,9 @@ int? parseArmedPauseAtLayer(Object? macroVars) {
 bool parseArmedPauseNextLayer(Object? macroVars) {
   try {
     if (macroVars is! Map) return false;
-    final raw = (macroVars as Map)['pause_next_layer'];
+    final raw = macroVars['pause_next_layer'];
     if (raw is! Map) return false;
-    return (raw as Map)['enable'] == true;
+    return raw['enable'] == true;
   } catch (_) {
     return false;
   }
