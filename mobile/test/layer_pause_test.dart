@@ -305,7 +305,9 @@ void main() {
           'bed,progress,bogus,bed,progress', 'progress');
       expect(
         cfg.order.map((f) => f.name).toList(),
-        ['bed', 'progress', 'remaining', 'eta', 'hotend'],
+        // Unknowns dropped, dupes collapsed, then every field missing from
+        // the saved order appended in defaultOrder position (layer included).
+        ['bed', 'progress', 'remaining', 'eta', 'hotend', 'layer'],
       );
     });
 
