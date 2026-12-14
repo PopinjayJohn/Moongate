@@ -169,8 +169,10 @@ void main() {
       // _Poll(state: 'shutdown'), which _rank:590 and _isOffline:597 treat as
       // Offline - the real machine-error alert path, unlike the placeholder.
       // Both klippy states collapse to the same Poll state first.
-      for (final state in ['shutdown', 'error']) {
-        expect(printerStatusRank('shutdown'),
+      for (final klippyState in ['shutdown', 'error']) {
+        // _pollLanOnly maps both klippy states to _Poll(state: 'shutdown').
+        final pollState = klippyState == 'error' ? 'shutdown' : klippyState;
+        expect(printerStatusRank(pollState),
             printerStatusRank('offline'));
       }
     });
