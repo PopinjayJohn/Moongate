@@ -1290,13 +1290,15 @@ String? pauseArmedSegment({
   int? totalLayer,
   required String Function(int current, int total) singleLayer,
 }) {
-  final hasAt = pauseAtLayer != null && pauseAtLayer > 0;
+  final atLayer = pauseAtLayer;
+  final hasAt = atLayer != null && atLayer > 0;
   if (!hasAt && !pauseNextLayer) return null;
   final target =
-      hasAt ? pauseAtLayer! : (currentLayer != null ? currentLayer + 1 : null);
+      hasAt ? atLayer : (currentLayer != null ? currentLayer + 1 : null);
   if (target == null) return '⏸';
+  final total = totalLayer;
   final targetText =
-      (totalLayer ?? 0) > 0 ? singleLayer(target, totalLayer!) : '$target';
+      total != null && total > 0 ? singleLayer(target, total) : '$target';
   final toGo = currentLayer == null ? 0 : target - currentLayer;
   return toGo > 0 ? '⏸ $targetText ($toGo)' : '⏸ $targetText';
 }
