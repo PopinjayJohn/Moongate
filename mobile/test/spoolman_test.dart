@@ -222,6 +222,18 @@ void main() {
       );
     });
 
+    test('colors accept v0.27 bare-hex color_hex', () {
+      // Live Spoolman 0.27 sends `color_hex: "615E5E"` (no #); the swatch
+      // parser strips # itself, so the raw string passes straight through.
+      expect(
+        Spool.fromJson({
+          'id': 9,
+          'filament': {'name': 'Grey', 'color_hex': '615E5E'},
+        }).filament?.colors,
+        ['615E5E'],
+      );
+    });
+
     test('displayName/vendorName degrade gracefully', () {
       expect(Spool.fromJson({'id': 4}).displayName, 'Spool #4');
       expect(
