@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:moongate/models/printer_config.dart';
 import 'package:moongate/models/spool.dart';
 import 'package:moongate/services/spoolman_service.dart';
 
@@ -31,6 +32,11 @@ import 'package:moongate/services/spoolman_service.dart';
 //      live-tested to avoid touching user state.
 //   2. Proxy write methods (request_method POST/PATCH/PUT + "body") —
 //      OpenAPI-authoritative, NOT live-tested.
+//   3. Phase 2 edit/create (spoolUpdateBody / spoolCreateBody /
+//      validateSpoolField / parseFilamentListResult + updateSpool /
+//      createSpool / listFilaments via proxyWrite): the groups below run
+//      against the REAL statics — OpenAPI-authoritative, NOT live-tested
+//      (same convention as the clear path).
 //
 // Mirrors (cite lines in spoolman_service.dart):
 //   supplementHeaders — the header rule inlined at every call site
@@ -83,6 +89,25 @@ bool spoolSupportedFromResult(Map<String, dynamic>? result) =>
 List<Spool> applyArchivedFilter(List<Spool> spools,
         {bool includeArchived = false}) =>
     includeArchived ? spools : spools.where((s) => !s.archived).toList();
+
+// ── Phase 2 write-guard mirror ─────────────────────────────────────────────
+//
+// The Phase 2 groups below run against the REAL statics
+// (SpoolmanService.spoolUpdateBody/spoolCreateBody/validateSpoolField/
+// parseFilamentListResult, plus the real updateSpool empty-body guard).
+// The only Phase 2 mirror left is the proxyJson status guard, which cannot
+// run without a live transport (same reason resultMapFromResponse exists):
+/// Mirror of the proxyJson status guard (spoolman_service.dart proxyJson):
+/// non-200 -> null (the edit/create wrappers map null -> false); 200 ->
+/// the unwrapped envelope. Never throws.
+dynamic writeResultFromResponse(int statusCode, String body) {
+  try {
+    if (statusCode != 200) return null;
+    return SpoolmanService.unwrapProxyEnvelope(body);
+  } catch (_) {
+    return null;
+  }
+}
 
 void main() {
   group('Spool.fromJson (spool.dart; location/lot/comment fields kept)', () {
@@ -590,6 +615,256 @@ void main() {
       // And the flag never leaks as a bare param: it travels as
       // allow_archived inside the proxy query string.
       expect(SpoolmanService.buildSpoolListQuery(), isNull);
+    });
+  });
+
+  group('PROVISIONAL: Phase 2 update/create bodies (real statics)', () {
+    test('update body includes only non-null fields', () {
+      expect(
+        SpoolmanService.spoolUpdateBody(
+            remainingWeight: 321.5, location: 'Drybox A'),
+        {'remaining_weight': 321.5, 'location': 'Drybox A'},
+      );
+      expect(
+        SpoolmanService.spoolUpdateBody(
+            lotNr: 'LOT-42',
+            comment: 'weigh-in',
+            usedWeight: 10,
+            filamentId: 3),
+        {
+          'lot_nr': 'LOT-42',
+          'comment': 'weigh-in',
+          'used_weight': 10,
+          'filament_id': 3,
+        },
+      );
+    });
+
+    test('all-null update builds {} and the real service skips the call',
+        () async {
+      expect(SpoolmanService.spoolUpdateBody(), isEmpty);
+      // Real updateSpool guard (spoolman_service.dart updateSpool): an empty
+      // body returns false BEFORE any transport is touched — no HTTP, no
+      // Supabase, so this runs with a dummy config and still pins it.
+      final service = SpoolmanService(
+          const PrinterConfig(id: 'test', name: 'test'));
+      expect(await service.updateSpool(8), isFalse);
+    });
+
+    test('archived:false is explicit, never dropped as falsy', () {
+      // The builder branches on != null, not on truthiness.
+      expect(SpoolmanService.spoolUpdateBody(archived: false),
+          {'archived': false});
+      expect(
+          SpoolmanService.spoolUpdateBody(archived: true), {'archived': true});
+      expect(
+          SpoolmanService.spoolUpdateBody().containsKey('archived'), isFalse);
+    });
+
+    test('create body always carries filament_id; optionals omitted', () {
+      expect(SpoolmanService.spoolCreateBody(filamentId: 3),
+          {'filament_id': 3});
+      expect(
+        SpoolmanService.spoolCreateBody(
+          filamentId: 3,
+          initialWeight: 1000,
+          remainingWeight: 750,
+          location: 'Drybox A',
+          lotNr: 'LOT-1',
+          comment: 'fresh',
+        ),
+        {
+          'filament_id': 3,
+          'initial_weight': 1000,
+          'remaining_weight': 750,
+          'location': 'Drybox A',
+          'lot_nr': 'LOT-1',
+          'comment': 'fresh',
+        },
+      );
+    });
+  });
+
+  group('PROVISIONAL: Phase 2 validation (real validateSpoolField)', () {
+    test('negative/NaN/infinite weight rejected (num and text forms)', () {
+      for (final field in [
+        'remaining_weight',
+        'remainingWeight',
+        'usedWeight',
+        'initialWeight',
+        'spoolWeight',
+        'price',
+      ]) {
+        expect(SpoolmanService.validateSpoolField(field, -1), isNotNull,
+            reason: field);
+        expect(SpoolmanService.validateSpoolField(field, '-0.5'), isNotNull,
+            reason: field);
+        expect(SpoolmanService.validateSpoolField(field, double.nan),
+            isNotNull,
+            reason: field);
+        expect(SpoolmanService.validateSpoolField(field, double.infinity),
+            isNotNull,
+            reason: field);
+        expect(
+            SpoolmanService.validateSpoolField(
+                field, double.negativeInfinity),
+            isNotNull,
+            reason: field);
+        expect(SpoolmanService.validateSpoolField(field, 'abc'), isNotNull,
+            reason: field);
+      }
+      // NaN/±infinity also break jsonEncode, so they must die here.
+    });
+
+    test('string limits: 64 ok / 65 rejected; 1024 ok / 1025 rejected', () {
+      // Caps pinned against the real OpenAPI maxLength consts.
+      expect(SpoolmanService.spoolLocationMaxLength, 64);
+      expect(SpoolmanService.spoolLotNrMaxLength, 64);
+      expect(SpoolmanService.spoolCommentMaxLength, 1024);
+      expect(SpoolmanService.validateSpoolField('location', 'x' * 64), isNull);
+      expect(
+          SpoolmanService.validateSpoolField('location', 'x' * 65), isNotNull);
+      expect(SpoolmanService.validateSpoolField('lot_nr', 'x' * 64), isNull);
+      expect(
+          SpoolmanService.validateSpoolField('lotNr', 'x' * 65), isNotNull);
+      expect(SpoolmanService.validateSpoolField('comment', 'x' * 1024), isNull);
+      expect(
+          SpoolmanService.validateSpoolField('comment', 'x' * 1025), isNotNull);
+    });
+
+    test('valid inputs pass; blank/unknown fields are valid', () {
+      expect(SpoolmanService.validateSpoolField('remaining_weight', null),
+          isNull);
+      expect(SpoolmanService.validateSpoolField('remaining_weight', ''), isNull);
+      expect(SpoolmanService.validateSpoolField('remaining_weight', 0), isNull);
+      expect(SpoolmanService.validateSpoolField('remaining_weight', '0'),
+          isNull);
+      expect(
+          SpoolmanService.validateSpoolField(
+              'remaining_weight', 321.5),
+          isNull);
+      expect(
+          SpoolmanService.validateSpoolField(
+              'location', 'Drybox A'),
+          isNull);
+      expect(
+          SpoolmanService.validateSpoolField(
+              'comment', 'weigh-in 2026-12-01'),
+          isNull);
+      // The filament picker has no free text; unknown fields stay valid.
+      expect(SpoolmanService.validateSpoolField('filament_id', 3), isNull);
+      expect(SpoolmanService.validateSpoolField('archived', false), isNull);
+      expect(SpoolmanService.validateSpoolField('whatever', 'x'), isNull);
+    });
+  });
+
+  group('PROVISIONAL: proxyWrite PATCH (OpenAPI-only, NOT live-tested)', () {
+    test('PATCH /v1/spool/8 carries request_method + path + body passthrough',
+        () async {
+      Map<String, dynamic>? seenJson;
+      String? seenMethod;
+      Uri? seenUrl;
+      final client = MockClient((http.Request req) async {
+        seenMethod = req.method;
+        seenUrl = req.url;
+        seenJson = jsonDecode(req.body) as Map<String, dynamic>;
+        return http.Response(jsonEncode({'result': {'id': 8}}), 200);
+      });
+      final update = SpoolmanService.spoolUpdateBody(
+          remainingWeight: 300, location: 'Drybox A', archived: false);
+      final resp = await client.post(
+        Uri.parse('http://192.168.1.50:7125/server/spoolman/proxy'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode(SpoolmanService.proxyBody(
+            'PATCH', SpoolmanService.proxyPath('spool/8'),
+            body: update)),
+      );
+      expect(seenMethod, 'POST');
+      expect(seenUrl?.path, '/server/spoolman/proxy');
+      expect(seenJson?['request_method'], 'PATCH');
+      expect(seenJson?['path'], '/v1/spool/8');
+      expect(seenJson?['body'], {
+        'remaining_weight': 300,
+        'location': 'Drybox A',
+        'archived': false,
+      });
+      // Envelope unwrap: {"result": {...}} -> bare spool.
+      expect(
+          SpoolmanService.parseSpoolResult(
+              SpoolmanService.unwrapProxyEnvelope(resp.body))?.id,
+          8);
+    });
+
+    test('non-2xx write -> null (service surfaces false), never throws',
+        () async {
+      // Mirror of the proxyJson guard (spoolman_service.dart proxyJson):
+      // non-200 answers null so the next path is tried; edit/create map
+      // the final null -> false.
+      for (final status in [400, 404, 500]) {
+        final client = MockClient(
+            (http.Request req) async => http.Response('boom', status));
+        final resp = await client.post(
+          Uri.parse('http://192.168.1.50:7125/server/spoolman/proxy'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(SpoolmanService.proxyBody(
+              'PATCH', SpoolmanService.proxyPath('spool/8'),
+              body: SpoolmanService.spoolUpdateBody(location: 'Drybox A'))),
+        );
+        expect(writeResultFromResponse(resp.statusCode, resp.body), isNull,
+            reason: 'HTTP $status');
+      }
+      expect(() => writeResultFromResponse(500, 'boom'), returnsNormally);
+    });
+  });
+
+  group('filament list (live shape: nested vendor + color_hex)', () {
+    Map<String, dynamic> filament(int id, String name, String vendor) => {
+          'id': id,
+          'name': name,
+          'vendor': {'id': id, 'name': vendor},
+          'material': 'PLA',
+          'diameter': 1.75,
+          'density': 1.24,
+          'color_hex': '#000000',
+        };
+
+    test('real SpoolFilament.fromJson parses the live shape', () {
+      final f =
+          SpoolFilament.fromJson(filament(3, 'PLA Matte Black', 'Bambu'));
+      expect(f.id, 3);
+      expect(f.name, 'PLA Matte Black');
+      expect(f.material, 'PLA');
+      expect(f.vendor?.name, 'Bambu');
+      expect(f.diameter, 1.75);
+      expect(f.density, 1.24);
+      // NOTE (not pinned): live filaments carry a single-string `color_hex`
+      // while the model reads `colors`/`color`, so no swatch is parsed here.
+      // If the filament picker needs swatches, the sibling extends fromJson
+      // (and this test) — deliberately left unpinned either way.
+      expect(() => SpoolFilament.fromJson(filament(3, 'PLA', 'Bambu')),
+          returnsNormally);
+    });
+
+    test('parseFilamentListResult skips bad entries, never throws', () {
+      // Real helper: null when not a List; non-object entries skipped via
+      // the real SpoolFilament.fromJson; bare objects kept as-is.
+      final filaments = SpoolmanService.parseFilamentListResult([
+        filament(3, 'PLA', 'Bambu'),
+        'nope',
+        42,
+        null,
+      ]);
+      expect(filaments?.map((f) => f.name), ['PLA']);
+      expect(filaments?.single.id, 3);
+      expect(filaments?.single.vendor?.name, 'Bambu');
+      expect(SpoolmanService.parseFilamentListResult('boom'), isNull);
+      expect(SpoolmanService.parseFilamentListResult({'id': 3}), isNull);
+      expect(
+        () => SpoolmanService.parseFilamentListResult(['nope', 42]),
+        returnsNormally,
+      );
+      expect(
+          SpoolmanService.parseFilamentListResult(['nope', 42]), isEmpty);
     });
   });
 }

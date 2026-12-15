@@ -21,8 +21,13 @@ class SpoolVendor {
       );
 }
 
-/// The filament nested under a spool (`spool.filament`).
+/// The filament nested under a spool (`spool.filament`), and one entry of
+/// the `GET /v1/filament` catalogue (see `SpoolmanService.listFilaments`).
 class SpoolFilament {
+  /// Spoolman filament id (-1 when absent): the Phase 2 sheet needs this to
+  /// map a picked catalogue entry back to `filament_id` on create/update.
+  final int id;
+
   final String name;
   final String material;
   final SpoolVendor? vendor;
@@ -39,6 +44,7 @@ class SpoolFilament {
   final List<String> colors;
 
   const SpoolFilament({
+    this.id = -1,
     required this.name,
     required this.material,
     this.vendor,
@@ -50,6 +56,7 @@ class SpoolFilament {
   factory SpoolFilament.fromJson(Map<String, dynamic> j) {
     final vendorJson = j['vendor'];
     return SpoolFilament(
+      id: (j['id'] as num?)?.toInt() ?? -1,
       name: (j['name'] as String?) ?? '',
       material: (j['material'] as String?) ?? '',
       vendor: vendorJson is Map<String, dynamic>
@@ -57,7 +64,7 @@ class SpoolFilament {
           : null,
       diameter: (j['diameter'] as num?)?.toDouble(),
       density: (j['density'] as num?)?.toDouble(),
-      colors: _stringList(j['colors'] ?? j['color']),
+      colors: _stringList(j['colors'] ?? j['color'] ?? j['color_hex']),
     );
   }
 }
@@ -115,8 +122,8 @@ class Spool {
   String get vendorName => filament?.vendor?.name ?? '';
 }
 
-/// Accept either a JSON list of strings or a single string (Spoolman's
-/// `colors` vs `color` spelling varies by version); anything else is [].
+/// Accept a JSON list of strings, a single string, or Spoolman v0.27's
+/// bare-hex `color_hex` (e.g. "615E5E"); anything else is [].
 List<String> _stringList(dynamic raw) {
   if (raw is List) return raw.whereType<String>().toList();
   if (raw is String && raw.isNotEmpty) return [raw];

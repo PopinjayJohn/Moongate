@@ -5,14 +5,18 @@ import '../../models/printer_config.dart';
 import '../../models/spool.dart';
 import '../../services/spoolman_service.dart';
 import '../../widgets/app_icons.dart';
+import 'spool_edit_sheet.dart';
 
-/// The per-printer spool sheet (Phase 1 — view + select): Spoolman's spools
-/// for this printer, driven through Moonraker's `[spoolman]` endpoints.
-/// Opened from the spool button on a dashboard tile ([TileSpoolButton]).
-/// Shows the active spool card on top (filament, vendor, material, remaining
-/// weight, location), then a searchable/filterable spool list: tap selects
-/// (with confirm), a clear action drops the active spool. Archived spools
-/// stay hidden behind a toggle. Read-only otherwise (edits are Phase 2).
+/// The per-printer spool sheet (Phase 2 — view + select + edit + create):
+/// Spoolman's spools for this printer, driven through Moonraker's `[spoolman]`
+/// endpoints. Opened from the spool button on a dashboard tile
+/// ([TileSpoolButton]). Shows the active spool card on top (filament, vendor,
+/// material, remaining weight, location), then a searchable/filterable spool
+/// list: tap selects (with confirm), a pencil edits one spool in place
+/// ([showSpoolEditSheet]), a clear action drops the active spool, and the
+/// header "+" creates one via a filament picker + detail form
+/// ([showSpoolCreateFlow], with a "set active" offer on success). Archived
+/// spools stay hidden behind a toggle.
 ///
 /// Structure mirrors the print-queue sheet (`queue_overlay.dart`): bottom
 /// sheet, SafeArea + keyboard padding, loading/error/empty states, and
@@ -250,6 +254,75 @@ class _SpoolSheetState extends State<_SpoolSheet> {
     }
   }
 
+  /// Pencil action: edit one spool in place. The sheet itself surfaces
+  /// validation and save failures; a true answer means refresh + toast here.
+  Future<void> _openEdit(Spool s) async {
+    if (_busy) return;
+    final saved = await showSpoolEditSheet(context, _service, s);
+    if (saved != true || !mounted) return;
+    await _load();
+    if (!mounted) return;
+    // No generated getter yet (no Flutter toolchain here to run gen-l10n):
+    // hardcoded English meanwhile.
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(content: Text('Spool saved')),
+    );
+  }
+
+  /// Header "+": filament picker + detail form, then offer to set the new
+  /// spool active on success.
+  Future<void> _create() async {
+    if (_busy) return;
+    final created = await showSpoolCreateFlow(context, _service);
+    if (created == null || !mounted) return;
+    await _load();
+    if (!mounted) return;
+    // No generated getter yet (no Flutter toolchain here to run gen-l10n):
+    // hardcoded English meanwhile.
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(content: Text('Spool created')),
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Set as active spool?'),
+        content: Text(created.displayName),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(AppLocalizations.of(ctx).commonCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Set active'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _busy = true;
+      _busyId = created.id;
+    });
+    final done = await _service.setActiveSpool(created.id);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _busyId = null;
+    });
+    if (done) {
+      await _load();
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('Spool selected')),
+      );
+    } else if (mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text(AppLocalizations.of(context).queueFailed)),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
@@ -284,6 +357,13 @@ class _SpoolSheetState extends State<_SpoolSheet> {
                       visualDensity: VisualDensity.compact,
                       onSelected: (v) =>
                           setState(() => _showArchived = v),
+                    ),
+                    IconButton(
+                      icon: const Icon(AppIcons.add),
+                      // No generated getter yet (no Flutter toolchain here to
+                      // run gen-l10n): hardcoded English meanwhile.
+                      tooltip: 'Add spool',
+                      onPressed: (_loading || _busy) ? null : _create,
                     ),
                     IconButton(
                       icon: const Icon(AppIcons.refresh),
@@ -467,9 +547,23 @@ class _SpoolSheetState extends State<_SpoolSheet> {
                   height: 20,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : selected
-                  ? Icon(AppIcons.check, color: theme.colorScheme.primary)
-                  : Icon(AppIcons.chevron_right, color: theme.hintColor),
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: const Icon(AppIcons.edit),
+                      // No generated getter yet (no Flutter toolchain here to
+                      // run gen-l10n): hardcoded English meanwhile.
+                      tooltip: 'Edit spool',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _busy ? null : () => _openEdit(s),
+                    ),
+                    if (selected)
+                      Icon(AppIcons.check, color: theme.colorScheme.primary)
+                    else
+                      Icon(AppIcons.chevron_right, color: theme.hintColor),
+                  ],
+                ),
           onTap: (_busy || selected) ? null : () => _select(s),
         );
       },

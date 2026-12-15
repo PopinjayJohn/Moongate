@@ -37,15 +37,18 @@ import 'supabase_service.dart';
 // Isolation points (if Spoolman changes shape, touch only these):
 //   * Response parsing: `models/spool.dart` (`fromJson`) plus the static
 //     helpers at the bottom of this file ([parseSpoolIdResult],
-//     [parseSpoolListBody]/[parseSpoolListResult], [unwrapProxyEnvelope]).
+//     [parseSpoolListBody]/[parseSpoolListResult], [parseSpoolResult],
+//     [parseFilamentListResult], [unwrapProxyEnvelope]).
 //   * Endpoint/body paths: [_spoolIdPath], [_proxyPath], [proxyPath] (JSON
-//     body path `/v1/...`), [proxyBody], [buildSpoolListQuery].
+//     body path `/v1/...`), [proxyBody], [buildSpoolListQuery],
+//     [spoolUpdateBody]/[spoolCreateBody], [validateSpoolField].
 //
 // PROVISIONAL (narrowed — everything else above is live-verified):
 //   * Clear path (POST `{}`/`{"spool_id": null}`): code-read only, NOT
 //     live-tested ([clearActiveSpool]).
 //   * Write methods via the proxy (POST/PATCH/PUT + `body`): OpenAPI-
-//     authoritative, NOT live-tested ([proxyWrite]).
+//     authoritative, NOT live-tested ([proxyWrite], [updateSpool],
+//     [createSpool], [spoolUpdateBody], [spoolCreateBody]).
 //
 // Transport (NOT assumed — mirrors every other supplement, e.g.
 // print_control_service.dart): LAN-first, then tunnel. On LAN no
@@ -58,9 +61,10 @@ import 'supabase_service.dart';
 // Direct-mode toggle or DHCP IP change takes effect on the next call.
 
 /// Moonraker `[spoolman]` data layer: active-spool id + spool list/detail +
-/// select/clear. All methods are best-effort: they return null/false on ANY
-/// failure (printer offline, no `[spoolman]`, shape mismatch), so the sheet
-/// hides/disables itself exactly like the plugin-update badge pattern.
+/// select/clear + spool edit/create + filament list. All methods are
+/// best-effort: they return null/false on ANY failure (printer offline, no
+/// `[spoolman]`, shape mismatch), so the sheet hides/disables itself exactly
+/// like the plugin-update badge pattern.
 class SpoolmanService {
   final PrinterConfig config;
   SpoolmanService(this.config);
@@ -361,6 +365,99 @@ class SpoolmanService {
     return ok ?? false;
   }
 
+  /// Update spool [id] via `POST proxy` (`PATCH /v1/spool/{id}`) with a body
+  /// containing ONLY the non-null fields (see [spoolUpdateBody]), so
+  /// untouched attributes are never overwritten server-side. True once
+  /// Moonraker answers 2xx on any path of the LAN-first/tunnel ladder
+  /// ([proxyWrite] answers null on any non-2xx); false on ANY failure
+  /// (best-effort, see class doc). A call with every field null sends
+  /// nothing and returns false.
+  ///
+  /// PROVISIONAL — OpenAPI-authoritative, NOT live-tested (deliberately, to
+  /// avoid touching user state — same convention as [clearPayload]).
+  /// Re-verify live before relying on the exact payload.
+  Future<bool> updateSpool(
+    int id, {
+    double? remainingWeight,
+    double? usedWeight,
+    String? location,
+    String? lotNr,
+    String? comment,
+    bool? archived,
+    int? filamentId,
+    double? price,
+    double? initialWeight,
+    double? spoolWeight,
+  }, [
+    PrinterConfig? printer,
+  ]) async {
+    final body = spoolUpdateBody(
+      remainingWeight: remainingWeight,
+      usedWeight: usedWeight,
+      location: location,
+      lotNr: lotNr,
+      comment: comment,
+      archived: archived,
+      filamentId: filamentId,
+      price: price,
+      initialWeight: initialWeight,
+      spoolWeight: spoolWeight,
+    );
+    if (body.isEmpty) return false;
+    final result = await proxyWrite('PATCH', proxyPath('spool/$id'),
+        body: body, printer: printer ?? config);
+    return result != null;
+  }
+
+  /// Create a spool via `POST proxy` (`POST /v1/spool`). Returns the created
+  /// spool, or null when every path of the LAN-first/tunnel ladder failed
+  /// (best-effort, see class doc).
+  ///
+  /// PROVISIONAL — OpenAPI-authoritative, NOT live-tested (deliberately, to
+  /// avoid touching user state — same convention as [clearPayload]).
+  /// Re-verify live before relying on the exact payload.
+  Future<Spool?> createSpool({
+    required int filamentId,
+    double? initialWeight,
+    double? remainingWeight,
+    double? spoolWeight,
+    String? location,
+    String? lotNr,
+    String? comment,
+    double? price,
+  }, [
+    PrinterConfig? printer,
+  ]) async {
+    final result = await proxyWrite(
+      'POST',
+      proxyPath('spool'),
+      body: spoolCreateBody(
+        filamentId: filamentId,
+        initialWeight: initialWeight,
+        remainingWeight: remainingWeight,
+        spoolWeight: spoolWeight,
+        location: location,
+        lotNr: lotNr,
+        comment: comment,
+        price: price,
+      ),
+      printer: printer ?? config,
+    );
+    return parseSpoolResult(result);
+  }
+
+  /// The filament catalogue via `POST proxy` (`GET /v1/filament`), for the
+  /// Phase 2 create/edit sheet's filament picker. Null when every path of
+  /// the LAN-first/tunnel ladder failed; empty when Spoolman simply has no
+  /// filaments. Entries that do not parse are skipped (best-effort, see
+  /// class doc).
+  Future<List<SpoolFilament>?> listFilaments(
+      [PrinterConfig? printer]) async {
+    final result = await proxyJson('GET', proxyPath('filament'),
+        printer: printer ?? config);
+    return parseFilamentListResult(result);
+  }
+
   // ── Parsing (single place per shape — see header) ─────────────────────────
 
   /// Payload for [clearActiveSpool]: `{"spool_id": null}`.
@@ -370,6 +467,145 @@ class SpoolmanService {
   /// so an explicit null (or, equivalently, `{}`) clears. Static + visible
   /// for testing without touching live user state.
   static Map<String, dynamic> clearPayload() => {'spool_id': null};
+
+  /// Build the Spoolman-side body for `PATCH /v1/spool/{id}` ([updateSpool]):
+  /// snake_case keys for ONLY the non-null fields, so untouched attributes
+  /// are never overwritten server-side. Static + visible for testing without
+  /// touching live user state.
+  ///
+  /// PROVISIONAL — OpenAPI-authoritative, NOT live-tested (same convention
+  /// as [clearPayload]).
+  static Map<String, dynamic> spoolUpdateBody({
+    double? remainingWeight,
+    double? usedWeight,
+    String? location,
+    String? lotNr,
+    String? comment,
+    bool? archived,
+    int? filamentId,
+    double? price,
+    double? initialWeight,
+    double? spoolWeight,
+  }) {
+    final body = <String, dynamic>{};
+    if (remainingWeight != null) body['remaining_weight'] = remainingWeight;
+    if (usedWeight != null) body['used_weight'] = usedWeight;
+    if (location != null) body['location'] = location;
+    if (lotNr != null) body['lot_nr'] = lotNr;
+    if (comment != null) body['comment'] = comment;
+    if (archived != null) body['archived'] = archived;
+    if (filamentId != null) body['filament_id'] = filamentId;
+    if (price != null) body['price'] = price;
+    if (initialWeight != null) body['initial_weight'] = initialWeight;
+    if (spoolWeight != null) body['spool_weight'] = spoolWeight;
+    return body;
+  }
+
+  /// Build the Spoolman-side body for `POST /v1/spool` ([createSpool]):
+  /// `filament_id` always present, every other snake_case key only when
+  /// non-null. Static + visible for testing without touching live user
+  /// state.
+  ///
+  /// PROVISIONAL — OpenAPI-authoritative, NOT live-tested (same convention
+  /// as [clearPayload]).
+  static Map<String, dynamic> spoolCreateBody({
+    required int filamentId,
+    double? initialWeight,
+    double? remainingWeight,
+    double? spoolWeight,
+    String? location,
+    String? lotNr,
+    String? comment,
+    double? price,
+  }) {
+    final body = <String, dynamic>{'filament_id': filamentId};
+    if (initialWeight != null) body['initial_weight'] = initialWeight;
+    if (remainingWeight != null) body['remaining_weight'] = remainingWeight;
+    if (spoolWeight != null) body['spool_weight'] = spoolWeight;
+    if (location != null) body['location'] = location;
+    if (lotNr != null) body['lot_nr'] = lotNr;
+    if (comment != null) body['comment'] = comment;
+    if (price != null) body['price'] = price;
+    return body;
+  }
+
+  /// Field-length caps from the Spoolman OpenAPI (`maxLength`), enforced by
+  /// [validateSpoolField]. Static + visible for testing.
+  static const int spoolLocationMaxLength = 64;
+  static const int spoolLotNrMaxLength = 64;
+  static const int spoolCommentMaxLength = 1024;
+
+  /// UI-readable validation errors: plain English consts (the Phase 2 sheet
+  /// hardcodes matching copy meanwhile — no Flutter toolchain here to run
+  /// gen-l10n; TODO(l10n) once that exists). Returned by
+  /// [validateSpoolField]; null means valid.
+  static const String spoolWeightError = 'Enter 0 or more';
+  static const String spoolShortTextError = 'Keep to 64 characters or fewer';
+  static const String spoolCommentError = 'Keep to 1024 characters or fewer';
+
+  /// Validate one spool form field. [field] accepts camelCase or snake_case
+  /// (`remainingWeight`/`remaining_weight`, `usedWeight`, `initialWeight`,
+  /// `spoolWeight`, `price`, `location`, `lotNr`/`lot_nr`, `comment`).
+  /// [value] is the raw form value: a num or its text (empty/null = field
+  /// left blank = valid, every Phase 2 field is optional except the
+  /// filament picker, which has no free text to validate). Returns a
+  /// [spoolWeightError]/[spoolShortTextError]/[spoolCommentError] const on
+  /// violation, null when valid or the field is unknown. Never throws.
+  /// Static + visible for testing without a live printer.
+  ///
+  /// Rules: weights (and price) must parse to a finite number >= 0;
+  /// location/lotNr <= 64 chars; comment <= 1024 chars (per OpenAPI
+  /// maxLength).
+  static String? validateSpoolField(String field, Object? value) {
+    switch (field.trim().toLowerCase().replaceAll('_', '')) {
+      case 'remainingweight':
+      case 'usedweight':
+      case 'initialweight':
+      case 'spoolweight':
+      case 'price':
+        return _validateSpoolWeight(value);
+      case 'location':
+        return _validateSpoolLength(
+            value, spoolLocationMaxLength, spoolShortTextError);
+      case 'lotnr':
+        return _validateSpoolLength(
+            value, spoolLotNrMaxLength, spoolShortTextError);
+      case 'comment':
+        return _validateSpoolLength(
+            value, spoolCommentMaxLength, spoolCommentError);
+      default:
+        return null;
+    }
+  }
+
+  /// Weight rule behind [validateSpoolField]: null/blank = valid (optional
+  /// field); otherwise the value must be a finite number >= 0. Never throws.
+  static String? _validateSpoolWeight(Object? value) {
+    if (value == null) return null;
+    if (value is String) {
+      final text = value.trim();
+      if (text.isEmpty) return null;
+      final parsed = double.tryParse(text);
+      if (parsed == null || !parsed.isFinite || parsed < 0) {
+        return spoolWeightError;
+      }
+      return null;
+    }
+    if (value is num) {
+      final v = value.toDouble();
+      if (!v.isFinite || v < 0) return spoolWeightError;
+      return null;
+    }
+    return spoolWeightError;
+  }
+
+  /// Length rule behind [validateSpoolField]: null = valid; non-strings are
+  /// stringified. Never throws.
+  static String? _validateSpoolLength(Object? value, int max, String error) {
+    if (value == null) return null;
+    final text = value is String ? value : '$value';
+    return text.length <= max ? null : error;
+  }
 
   /// Parse the `result` map of GET `spool_id` into the active spool id.
   /// Returns null when no spool is active OR the shape mismatches (both are
@@ -452,6 +688,27 @@ class SpoolmanService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Parse the UNWRAPPED filament-list result (a List of bare Spoolman
+  /// objects, as returned by [proxyJson]) into filaments. Returns null when
+  /// [result] is not a List (so the caller tries the next path), an empty
+  /// list when Spoolman simply has no filaments. Entries that are not
+  /// objects or that fail [SpoolFilament.fromJson] are skipped
+  /// (best-effort). Never throws. Static + visible for testing without a
+  /// live printer.
+  static List<SpoolFilament>? parseFilamentListResult(dynamic result) {
+    if (result is! List) return null;
+    final out = <SpoolFilament>[];
+    for (final item in result) {
+      if (item is! Map<String, dynamic>) continue;
+      try {
+        out.add(SpoolFilament.fromJson(item));
+      } catch (_) {
+        continue;
+      }
+    }
+    return out;
   }
 
   static bool _isSuccess(int status) =>
