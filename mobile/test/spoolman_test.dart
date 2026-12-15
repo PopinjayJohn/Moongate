@@ -20,23 +20,16 @@ import 'package:moongate/services/spoolman_service.dart';
 // listSpools) is pinned with pure-Dart mirrors + MockClient tests that cite
 // the source lines they must stay in sync with.
 //
-// LIVE-VERIFIED (Moonraker v0.11.0 + Spoolman 0.27.1): GET/POST spool_id,
+// LIVE-VERIFIED (Moonraker v0.11.0 + Spoolman 0.27.1, 2026-12-16, full cycle
+// on a throwaway spool, state restored): GET/POST spool_id (incl. POST {}
+// clear -> null; explicit {"spool_id": null} is REJECTED with 400),
 // POST-only /server/spoolman/proxy with JSON
 // {"request_method","path":"/v1/...","query"} returning the Moonraker
 // envelope {"result": <spoolman JSON>} (list, filament_id=3 passthrough,
-// single /v1/spool/8), and allow_archived=true for archived rows.
-//
-// PROVISIONAL (narrowed — everything else above is live-verified):
-//   1. Clear path: POST spool_id {"spool_id": null} — code-read from
-//      Moonraker get_int("spool_id", None) -> set_active_spool(None), NOT
-//      live-tested to avoid touching user state.
-//   2. Proxy write methods (request_method POST/PATCH/PUT + "body") —
-//      OpenAPI-authoritative, NOT live-tested.
-//   3. Phase 2 edit/create (spoolUpdateBody / spoolCreateBody /
-//      validateSpoolField / parseFilamentListResult + updateSpool /
-//      createSpool / listFilaments via proxyWrite): the groups below run
-//      against the REAL statics — OpenAPI-authoritative, NOT live-tested
-//      (same convention as the clear path).
+// single /v1/spool/8, allow_archived=true), and live create (POST /v1/spool),
+// PATCH (remaining_weight + location), select, clear, restore, delete (404
+// after). The groups below run against the REAL statics — live-verified,
+// pinned here for regression cover.
 //
 // Mirrors (cite lines in spoolman_service.dart):
 //   supplementHeaders — the header rule inlined at every call site
@@ -391,12 +384,10 @@ void main() {
       expect(jsonDecode(seenBody!), {'spool_id': 5});
     });
 
-    test('PROVISIONAL: clear is POST {"spool_id": null} (code-verified only)',
-        () async {
-      // clearActiveSpool — code-read from Moonraker get_int("spool_id",
-      // None) -> set_active_spool(None); NOT live-tested to avoid touching
-      // user state. Pins the agreed payload so a live re-verify only
-      // touches the service + this test.
+    test('clear is POST {} (live-verified 2026-12-16)', () async {
+      // clearActiveSpool — LIVE-VERIFIED against Moonraker v0.11: POST {}
+      // clears (200, spool_id -> null); an explicit {"spool_id": null} is
+      // rejected with 400 (get_int calls int(None)). Pins the payload.
       String? seenMethod;
       String? seenBody;
       final client = MockClient((http.Request req) async {
@@ -410,7 +401,7 @@ void main() {
         body: jsonEncode(SpoolmanService.clearPayload()),
       );
       expect(seenMethod, 'POST');
-      expect(jsonDecode(seenBody!), {'spool_id': null});
+      expect(jsonDecode(seenBody!), isEmpty);
     });
   });
 
@@ -444,8 +435,9 @@ void main() {
       );
     });
 
-    test('PROVISIONAL: proxyBody write shape carries body (OpenAPI-only)', () {
-      // Write methods NOT live-tested; OpenAPI-authoritative per header.
+    test('proxyBody write shape carries body (live-verified)', () {
+      // Write methods live-verified 2026-12-16 (create + PATCH against the
+      // real instance); shape pinned here for regression cover.
       final body = SpoolmanService.proxyBody('PATCH', '/v1/spool/8',
           body: {'location': 'Drybox A'});
       expect(body['request_method'], 'PATCH');

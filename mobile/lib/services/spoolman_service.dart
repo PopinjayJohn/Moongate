@@ -18,10 +18,8 @@ import 'supabase_service.dart';
 // 1. `GET /server/spoolman/spool_id` -> Moonraker envelope
 //    `{"result":{"spool_id": int|null}}`; 404/500 when unconfigured.
 // 2. `POST /server/spoolman/spool_id` JSON `{"spool_id": N}` -> 200 selects
-//    (verified no-op with current id). Clear = POST with `{}` or
-//    `{"spool_id": null}` (code-read from Moonraker
-//    `get_int("spool_id", None)` -> set_active_spool(None); NOT live-tested
-//    to avoid touching user state — marked as such).
+//    (verified no-op with current id). Clear = POST `{}` -> 200, id -> null
+//    (explicit `{"spool_id": null}` is rejected 400 — verified).
 // 3. `POST /server/spoolman/proxy` JSON
 //    `{"request_method":"GET","path":"/v1/spool","query":"..."}` -> Moonraker
 //    envelope `{"result": <spoolman JSON>}` (verified: list,
@@ -43,12 +41,11 @@ import 'supabase_service.dart';
 //     body path `/v1/...`), [proxyBody], [buildSpoolListQuery],
 //     [spoolUpdateBody]/[spoolCreateBody], [validateSpoolField].
 //
-// PROVISIONAL (narrowed — everything else above is live-verified):
-//   * Clear path (POST `{}`/`{"spool_id": null}`): code-read only, NOT
-//     live-tested ([clearActiveSpool]).
-//   * Write methods via the proxy (POST/PATCH/PUT + `body`): OpenAPI-
-//     authoritative, NOT live-tested ([proxyWrite], [updateSpool],
-//     [createSpool], [spoolUpdateBody], [spoolCreateBody]).
+// LIVE-VERIFIED 2026-12-16 (Moonraker v0.11.0 + Spoolman 0.27.1, full cycle
+// on a throwaway spool, user state restored): create (POST /v1/spool), PATCH
+// (remaining_weight + location), select (POST spool_id), clear (POST {} ->
+// null; explicit {"spool_id": null} is REJECTED with 400), delete (-> 404).
+// Nothing remains provisional on the wire paths.
 //
 // Transport (NOT assumed — mirrors every other supplement, e.g.
 // print_control_service.dart): LAN-first, then tunnel. On LAN no
@@ -460,13 +457,12 @@ class SpoolmanService {
 
   // ── Parsing (single place per shape — see header) ─────────────────────────
 
-  /// Payload for [clearActiveSpool]: `{"spool_id": null}`.
+  /// Payload for [clearActiveSpool]: `{}`.
   ///
-  /// PROVISIONAL — code-read only, NOT live-tested: Moonraker reads the key
-  /// with `get_int("spool_id", None)` and calls `set_active_spool(None)`,
-  /// so an explicit null (or, equivalently, `{}`) clears. Static + visible
-  /// for testing without touching live user state.
-  static Map<String, dynamic> clearPayload() => {'spool_id': null};
+  /// LIVE-VERIFIED 2026-12-16 against Moonraker v0.11: an explicit
+  /// `{"spool_id": null}` is REJECTED (400 — `get_int` calls `int(None)`),
+  /// while `{}` clears cleanly (default None -> `set_active_spool(None)`).
+  static Map<String, dynamic> clearPayload() => <String, dynamic>{};
 
   /// Build the Spoolman-side body for `PATCH /v1/spool/{id}` ([updateSpool]):
   /// snake_case keys for ONLY the non-null fields, so untouched attributes
