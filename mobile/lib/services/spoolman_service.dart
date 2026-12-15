@@ -279,13 +279,12 @@ class SpoolmanService {
   /// are ALSO filtered client-side unless [includeArchived], so a server
   /// that ignores the params still shows the right list. Null when every
   /// path failed; empty when the printer simply has no (matching) spools.
-  Future<List<Spool>?> listSpools(
-    [
-    PrinterConfig? printer, {
+  Future<List<Spool>?> listSpools({
+    PrinterConfig? printer,
     String? location,
     int? filamentId,
     bool includeArchived = false,
-  ]) async {
+  }) async {
     final query = buildSpoolListQuery(
       location: location,
       filamentId: filamentId,
@@ -385,9 +384,8 @@ class SpoolmanService {
     double? price,
     double? initialWeight,
     double? spoolWeight,
-  }, [
     PrinterConfig? printer,
-  ]) async {
+  }) async {
     final body = spoolUpdateBody(
       remainingWeight: remainingWeight,
       usedWeight: usedWeight,
@@ -422,9 +420,8 @@ class SpoolmanService {
     String? lotNr,
     String? comment,
     double? price,
-  }, [
     PrinterConfig? printer,
-  ]) async {
+  }) async {
     final result = await proxyWrite(
       'POST',
       proxyPath('spool'),

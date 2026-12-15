@@ -760,7 +760,8 @@ class _FilamentPickerState extends State<_FilamentPicker> {
     final theme = Theme.of(context);
     const physics = AlwaysScrollableScrollPhysics();
     if (_loading) {
-      return const ListView(
+      // NOTE: not const — CircularProgressIndicator isn't const-constructible.
+      return ListView(
         physics: physics,
         shrinkWrap: true,
         children: [

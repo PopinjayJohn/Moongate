@@ -552,7 +552,8 @@ class _SpoolSheetState extends State<_SpoolSheet> {
     final theme = Theme.of(context);
     const physics = AlwaysScrollableScrollPhysics();
     if (_loading && _spools.isEmpty) {
-      return const ListView(
+      // NOTE: not const — CircularProgressIndicator isn't const-constructible.
+      return ListView(
         physics: physics,
         children: [
           Padding(
