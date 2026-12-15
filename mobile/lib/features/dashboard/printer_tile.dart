@@ -31,6 +31,7 @@ import 'file_system_overlay.dart';
 import 'gcode_files_overlay.dart';
 import 'preheat_overlay.dart';
 import 'queue_overlay.dart';
+import 'spool_overlay.dart';
 import '../../widgets/app_icons.dart';
 import '../../widgets/chamber_fan_icon.dart';
 import '../../widgets/heater_icon.dart';
@@ -878,6 +879,7 @@ class _PrinterTileState extends ConsumerState<PrinterTile>
                       showGcodeFilesSheet(context, widget.printer, status: _status),
                   onOpenMacros: () =>
                       showControlPanel(context, widget.printer, _status),
+                  spoolPrinter: widget.printer,
                 ),
               ),
 
@@ -1088,6 +1090,7 @@ class _PrinterTileState extends ConsumerState<PrinterTile>
                   onOpenMacros: () =>
                       showControlPanel(context, widget.printer, _status),
                   lightPrinter: widget.printer,
+                  spoolPrinter: widget.printer,
                 ),
               ),
             Padding(
@@ -1268,6 +1271,11 @@ class _ActionRow extends StatelessWidget {
   /// The full tile leaves this null and keeps its bulb on the webcam.
   final PrinterConfig? lightPrinter;
 
+  /// Spoolman spool picker (Phase 1): both tile shapes pass their printer and
+  /// the row hosts a [TileSpoolButton], which hides itself when Moonraker has
+  /// no `[spoolman]` section (probed once per printer, cached per session).
+  final PrinterConfig? spoolPrinter;
+
   const _ActionRow({
     required this.status,
     required this.stopConfirmPending,
@@ -1277,6 +1285,7 @@ class _ActionRow extends StatelessWidget {
     required this.onOpenFiles,
     required this.onOpenMacros,
     this.lightPrinter,
+    this.spoolPrinter,
   });
 
   @override
@@ -1391,6 +1400,10 @@ class _ActionRow extends StatelessWidget {
               onTap: onOpenMacros,
             ),
           ],
+          // Spoolman spool picker (Phase 1): self-hiding when Moonraker has no
+          // [spoolman] section (see TileSpoolButton). Its own leading gap
+          // lives inside the visible branch, so a hidden button leaves none.
+          if (spoolPrinter != null) TileSpoolButton(printer: spoolPrinter!),
           // Stop while printing/paused (cancel the job); firmware-restart ONLY
           // when Klipper has errored - the one time a restart is the fix. Hidden
           // across the healthy idle states (Ready / complete / cancelled) so a
