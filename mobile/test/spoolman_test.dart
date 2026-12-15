@@ -10,46 +10,56 @@ import 'package:moongate/services/spoolman_service.dart';
 // the sibling lib port (models/spool.dart + services/spoolman_service.dart).
 //
 // Where the sibling exposes a static/testable unit (Spool.fromJson,
-// parseSpoolIdResult, parseSpoolListBody, proxyPath) the tests below run
-// against the REAL code, so implementation drift fails the test — the same
-// pattern as layer_pause_test.dart running fromPrefs against the real
-// NotifFieldsConfig. Transport/singleton-bound behavior (the _authedGet
-// header rule, the LAN-then-tunnel ladder, the archived client-side filter
-// inside listSpools) is pinned with pure-Dart mirrors + MockClient tests
-// that cite the source lines they must stay in sync with.
+// parseSpoolIdResult, parseSpoolListBody/parseSpoolListResult,
+// unwrapProxyEnvelope, proxyPath, proxyBody, buildSpoolListQuery) the tests
+// below run against the REAL code, so implementation drift fails the test —
+// the same pattern as layer_pause_test.dart running fromPrefs against the
+// real NotifFieldsConfig. Transport/singleton-bound behavior (the header
+// rule, the LAN-then-tunnel ladder, the archived client-side filter inside
+// listSpools) is pinned with pure-Dart mirrors + MockClient tests that cite
+// the source lines they must stay in sync with.
 //
-// PROVISIONAL: every wire shape below is provisional pending Phase 0 live
-// verification against a real Moonraker+Spoolman pair (plan Phase 0). If the
-// live instance disagrees, the live JSON wins: touch only the fromJson
-// factories in spool.dart plus parseSpoolIdResult / parseSpoolListBody /
-// proxyPath in spoolman_service.dart (the isolation points named in that
-// file's header), then update these tests to match.
+// LIVE-VERIFIED (Moonraker v0.11.0 + Spoolman 0.27.1): GET/POST spool_id,
+// POST-only /server/spoolman/proxy with JSON
+// {"request_method","path":"/v1/...","query"} returning the Moonraker
+// envelope {"result": <spoolman JSON>} (list, filament_id=3 passthrough,
+// single /v1/spool/8), and allow_archived=true for archived rows.
+//
+// PROVISIONAL (narrowed — everything else above is live-verified):
+//   1. Clear path: POST spool_id {"spool_id": null} — code-read from
+//      Moonraker get_int("spool_id", None) -> set_active_spool(None), NOT
+//      live-tested to avoid touching user state.
+//   2. Proxy write methods (request_method POST/PATCH/PUT + "body") —
+//      OpenAPI-authoritative, NOT live-tested.
 //
 // Mirrors (cite lines in spoolman_service.dart):
 //   supplementHeaders — the header rule inlined at every call site
-//     (119-122, 149-152, 192-195, 217-220, 275-278): LAN -> no Authorization
-//     header, tunnel -> Bearer. Precedent: printer_status_service.dart:644
-//     _authedGet; direct-mode contract in direct_notification_poll_test.dart.
-//   resultMapFromResponse — the envelope guard shared by spoolSupported
-//     (124-131) and getActiveSpoolId (154-160): non-200 -> null; body must be
-//     a Map with a Map result; spoolSupported additionally requires the
-//     `spool_id` KEY to be present (null value still means supported).
-//   applyArchivedFilter — the client-side archived filter in listSpools
-//     (204-206): includeArchived=false drops `archived == true` rows even
-//     when the server ignores the filter params.
+//     (spoolSupported/getActiveSpoolId GETs; proxyJson POST; set/clear POSTs):
+//     LAN -> no Authorization header, tunnel -> Bearer (Moonraker auth is
+//     transport-level, same as all supplements). Precedent:
+//     printer_status_service.dart:644 _authedGet; direct-mode contract in
+//     direct_notification_poll_test.dart.
+//   resultMapFromResponse — the envelope guard shared by spoolSupported and
+//     getActiveSpoolId: non-200 -> null; body must be a Map with a Map
+//     result; spoolSupported additionally requires the `spool_id` KEY to be
+//     present (null value still means supported).
+//   applyArchivedFilter — the client-side archived filter in listSpools:
+//     includeArchived=false drops `archived == true` rows even when the
+//     server ignores the filter params.
 
 // ── Mirrors ────────────────────────────────────────────────────────────────
 
 /// Mirror of the header rule inlined at every SpoolmanService call site:
 /// LAN goes header-less (Moonraker trusts the subnet / rejects our EdDSA
-/// token as a bad JWT), tunnel goes through the auth proxy with Bearer.
+/// token as a bad JWT), tunnel goes through the auth proxy with Bearer —
+/// including on tunnel POSTs (Moonraker auth is transport-level).
 Map<String, String>? supplementHeaders(
         {required bool isLan, required String token}) =>
     isLan ? null : {'Authorization': 'Bearer $token'};
 
-/// Mirror of the shared envelope guard (spoolSupported:124-131,
-/// getActiveSpoolId:154-160). Null on any failure: non-200, unparsable
-/// body, or a result that is not a Map. Never throws.
+/// Mirror of the shared envelope guard (spoolSupported, getActiveSpoolId).
+/// Null on any failure: non-200, unparsable body, or a result that is not a
+/// Map. Never throws.
 Map<String, dynamic>? resultMapFromResponse(int statusCode, String body) {
   try {
     if (statusCode != 200) return null;
@@ -63,19 +73,19 @@ Map<String, dynamic>? resultMapFromResponse(int statusCode, String body) {
   }
 }
 
-/// Mirror of the spoolSupported support signal (spoolman_service.dart:128-131):
-/// the `spool_id` KEY is present, even when its value is null (supported but
-/// no active spool). Anything else -> unsupported.
+/// Mirror of the spoolSupported support signal: the `spool_id` KEY is
+/// present, even when its value is null (supported but no active spool).
+/// Anything else -> unsupported.
 bool spoolSupportedFromResult(Map<String, dynamic>? result) =>
     result != null && result.containsKey('spool_id');
 
-/// Mirror of the client-side archived filter in listSpools (204-206).
+/// Mirror of the client-side archived filter in listSpools.
 List<Spool> applyArchivedFilter(List<Spool> spools,
         {bool includeArchived = false}) =>
     includeArchived ? spools : spools.where((s) => !s.archived).toList();
 
 void main() {
-  group('Spool.fromJson (spool.dart:93-107; PROVISIONAL pending Phase 0)', () {
+  group('Spool.fromJson (spool.dart; location/lot/comment fields kept)', () {
     test('full item parses every documented field', () {
       final s = Spool.fromJson({
         'id': 7,
@@ -110,9 +120,9 @@ void main() {
     });
 
     test('missing optional fields fall back (location/lot/comment -> "")', () {
-      // spool.dart:102-104 defaults location/lot_nr/comment to '' (NOT
-      // null) so rows render without null checks; filament/material/vendor
-      // degrade to null/'' (spool.dart:50-57, 97-99).
+      // spool.dart defaults location/lot_nr/comment to '' (NOT null) so
+      // rows render without null checks; filament/material/vendor degrade
+      // to null/''.
       final s = Spool.fromJson({
         'id': 8,
         'filament': {
@@ -160,7 +170,7 @@ void main() {
       expect(Spool.fromJson({'id': 1}).archived, isFalse);
     });
 
-    test('colors accept a list or a single string (spool.dart:118-124)', () {
+    test('colors accept a list or a single string', () {
       expect(
         Spool.fromJson({
           'id': 1,
@@ -199,8 +209,7 @@ void main() {
     });
   });
 
-  group('active-spool mapping (spoolman_service.dart:292-301; PROVISIONAL)',
-      () {
+  group('active-spool mapping (live-verified GET spool_id envelope)', () {
     test('{"result": {"spool_id": 5}} -> 5', () {
       expect(
         SpoolmanService.parseSpoolIdResult({
@@ -227,7 +236,7 @@ void main() {
           SpoolmanService.parseSpoolIdResult({'spool_id': [5]}), isNull);
     });
 
-    test('support signal is key presence, not value (mirror of 128-131)', () {
+    test('support signal is key presence, not value (mirror)', () {
       // Supported but no active spool: key present, value null.
       expect(spoolSupportedFromResult({'spool_id': null}), isTrue);
       expect(spoolSupportedFromResult({'spool_id': 5}), isTrue);
@@ -264,15 +273,14 @@ void main() {
     });
   });
 
-  group('header rule: LAN header-less, tunnel Bearer (plan section 1)', () {
+  group('header rule: LAN header-less, tunnel Bearer (incl. POSTs)', () {
     test('LAN supplement GET sends no Authorization header', () async {
       Map<String, String>? seenHeaders;
       final client = MockClient((http.Request req) async {
         seenHeaders = req.headers;
         return http.Response('{"result": {"spool_id": null}}', 200);
       });
-      // Mirror of the planned call-site headers with isLan: true
-      // (spoolman_service.dart:121-122, 151-152, 194-195, 219-220, 277-278).
+      // Mirror of the planned call-site headers with isLan: true.
       await client.get(
         Uri.parse('http://192.168.1.50:7125/server/spoolman/spool_id'),
         headers: supplementHeaders(isLan: true, token: ''),
@@ -281,27 +289,45 @@ void main() {
       expect(seenHeaders?['Authorization'], isNull);
     });
 
-    test('tunnel supplement GET sends Bearer (MockClient, capture headers)',
+    test('tunnel proxy POST sends Bearer + JSON body (live-verified shape)',
         () async {
+      // proxyJson: POST /server/spoolman/proxy with
+      // {"request_method","path","query"?} + Content-Type: application/json
+      // and Bearer off-LAN (Moonraker auth is transport-level).
+      String? seenMethod;
       Map<String, String>? seenHeaders;
       Uri? seenUrl;
+      Map<String, dynamic>? seenJson;
       final client = MockClient((http.Request req) async {
+        seenMethod = req.method;
         seenHeaders = req.headers;
         seenUrl = req.url;
+        seenJson = jsonDecode(req.body) as Map<String, dynamic>;
         return http.Response('{"result": []}', 200);
       });
-      await client.get(
-        Uri.parse(
-            'https://abc.tunnel.example${SpoolmanService.proxyPath('spool')}'),
-        headers: supplementHeaders(isLan: false, token: 'tok123'),
+      final body = SpoolmanService.proxyBody('GET',
+          SpoolmanService.proxyPath('spool'),
+          query: 'filament_id=3');
+      final headers = <String, String>{'Content-Type': 'application/json'};
+      headers.addAll(supplementHeaders(isLan: false, token: 'tok123') ?? {});
+      await client.post(
+        Uri.parse('https://abc.tunnel.example/server/spoolman/proxy'),
+        headers: headers,
+        body: jsonEncode(body),
       );
-      expect(seenHeaders?['authorization'], 'Bearer tok123');
+      expect(seenMethod, 'POST');
       expect(seenUrl?.path, '/server/spoolman/proxy');
+      expect(seenHeaders?['authorization'], 'Bearer tok123');
+      expect(seenHeaders?['content-type'], contains('application/json'));
+      expect(seenJson?['request_method'], 'GET');
+      expect(seenJson?['path'], '/v1/spool');
+      expect(seenJson?['query'], 'filament_id=3');
+      // Envelope unwrap: {"result": []} -> [].
+      expect(SpoolmanService.unwrapProxyEnvelope('{"result": []}'), []);
     });
 
     test('POST select keeps the same rule, plus a JSON body', () async {
-      // setActiveSpool (spoolman_service.dart:251-254): Content-Type always,
-      // Bearer only off-LAN.
+      // setActiveSpool: Content-Type always, Bearer only off-LAN.
       Map<String, String>? seenHeaders;
       String? seenBody;
       final client = MockClient((http.Request req) async {
@@ -320,9 +346,31 @@ void main() {
       expect(seenHeaders?['content-type'], contains('application/json'));
       expect(jsonDecode(seenBody!), {'spool_id': 5});
     });
+
+    test('PROVISIONAL: clear is POST {"spool_id": null} (code-verified only)',
+        () async {
+      // clearActiveSpool — code-read from Moonraker get_int("spool_id",
+      // None) -> set_active_spool(None); NOT live-tested to avoid touching
+      // user state. Pins the agreed payload so a live re-verify only
+      // touches the service + this test.
+      String? seenMethod;
+      String? seenBody;
+      final client = MockClient((http.Request req) async {
+        seenMethod = req.method;
+        seenBody = req.body;
+        return http.Response('{}', 200);
+      });
+      await client.post(
+        Uri.parse('http://192.168.1.50:7125/server/spoolman/spool_id'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode(SpoolmanService.clearPayload()),
+      );
+      expect(seenMethod, 'POST');
+      expect(jsonDecode(seenBody!), {'spool_id': null});
+    });
   });
 
-  group('proxy list shape tolerance (spoolman_service.dart:303-328)', () {
+  group('proxy POST contract (live-verified: POST-only proxy + unwrap)', () {
     Map<String, Object?> item(int id, {bool archived = false}) => {
           'id': id,
           'filament': {
@@ -332,13 +380,73 @@ void main() {
           'archived': archived,
         };
 
-    test('{"result": [...]} parses', () {
+    test('proxyBody builds the live-verified JSON shape', () {
+      expect(
+        SpoolmanService.proxyBody('GET', '/v1/spool'),
+        {'request_method': 'GET', 'path': '/v1/spool'},
+      );
+      expect(
+        SpoolmanService.proxyBody('GET', '/v1/spool',
+            query: 'filament_id=3'),
+        {
+          'request_method': 'GET',
+          'path': '/v1/spool',
+          'query': 'filament_id=3',
+        },
+      );
+      expect(
+        SpoolmanService.proxyBody('GET', '/v1/spool/8'),
+        {'request_method': 'GET', 'path': '/v1/spool/8'},
+      );
+    });
+
+    test('PROVISIONAL: proxyBody write shape carries body (OpenAPI-only)', () {
+      // Write methods NOT live-tested; OpenAPI-authoritative per header.
+      final body = SpoolmanService.proxyBody('PATCH', '/v1/spool/8',
+          body: {'location': 'Drybox A'});
+      expect(body['request_method'], 'PATCH');
+      expect(body['path'], '/v1/spool/8');
+      expect(body['body'], {'location': 'Drybox A'});
+    });
+
+    test('unwrapProxyEnvelope strips the Moonraker envelope once', () {
+      expect(
+        SpoolmanService.unwrapProxyEnvelope(
+            jsonEncode({'result': [item(1), item(2)]})),
+        [item(1), item(2)],
+      );
+      expect(
+        SpoolmanService.unwrapProxyEnvelope(jsonEncode({'result': item(8)})),
+        item(8),
+      );
+      expect(SpoolmanService.unwrapProxyEnvelope('{"result": null}'), isNull);
+      // No envelope -> null (caller tries the next path), never throws.
+      for (final body in ['boom', '{}', '[]', '{"result_missing": []}']) {
+        expect(() => SpoolmanService.unwrapProxyEnvelope(body), returnsNormally,
+            reason: body);
+        expect(SpoolmanService.unwrapProxyEnvelope(body), isNull, reason: body);
+      }
+    });
+
+    test('parseSpoolListResult parses the UNWRAPPED list', () {
+      final spools = SpoolmanService.parseSpoolListResult([item(1), item(2)]);
+      expect(spools?.map((s) => s.id), [1, 2]);
+    });
+
+    test('parseSpoolResult parses the UNWRAPPED single spool', () {
+      final spool = SpoolmanService.parseSpoolResult(item(8));
+      expect(spool?.id, 8);
+      expect(SpoolmanService.parseSpoolResult([item(1)]), isNull);
+      expect(SpoolmanService.parseSpoolResult(null), isNull);
+    });
+
+    test('{"result": [...]} parses (legacy string form)', () {
       final spools = SpoolmanService.parseSpoolListBody(
           jsonEncode({'result': [item(1), item(2)]}));
       expect(spools?.map((s) => s.id), [1, 2]);
     });
 
-    test('bare [...] parses', () {
+    test('bare [...] parses (legacy string form)', () {
       final spools =
           SpoolmanService.parseSpoolListBody(jsonEncode([item(3), item(4)]));
       expect(spools?.map((s) => s.id), [3, 4]);
@@ -355,64 +463,122 @@ void main() {
     });
 
     test('non-object items skipped; id-less items dropped (id -1 gate)', () {
-      // parseSpoolListBody:320-324 — whereType<Map> + id >= 0, mirroring the
-      // getSpool id gate (spoolman_service.dart:233-234).
       final spools = SpoolmanService.parseSpoolListBody(
           jsonEncode([item(1), 'nope', 42, {'filament': {}}]));
       expect(spools?.map((s) => s.id), [1]);
     });
 
-    test('proxy list GET via MockClient tolerates both envelopes', () async {
-      for (final body in [
-        '{"result": [{"id": 1, "filament": {"name": "PLA"}}]}',
-        '[{"id": 1, "filament": {"name": "PLA"}}]',
-      ]) {
-        final client = MockClient((http.Request req) async {
-          expect(req.url.queryParameters['path'], 'spool');
-          return http.Response(body, 200);
-        });
-        final resp = await client.get(
-          Uri.parse(
-              'http://192.168.1.50:7125${SpoolmanService.proxyPath('spool')}'),
-          headers: supplementHeaders(isLan: true, token: ''),
-        );
-        expect(SpoolmanService.parseSpoolListBody(resp.body)?.map((s) => s.id),
-            [1],
-            reason: body);
-      }
+    test('proxy list POST via MockClient: method + body + unwrap', () async {
+      // Live-verified: list is POST proxy {"request_method":"GET",
+      // "path":"/v1/spool"} -> {"result": [...]}; the helper returns the
+      // UNWRAPPED list.
+      String? seenMethod;
+      Map<String, dynamic>? seenJson;
+      final client = MockClient((http.Request req) async {
+        seenMethod = req.method;
+        seenJson = jsonDecode(req.body) as Map<String, dynamic>;
+        return http.Response(
+            jsonEncode({'result': [item(1)]}), 200);
+      });
+      final resp = await client.post(
+        Uri.parse('http://192.168.1.50:7125/server/spoolman/proxy'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode(SpoolmanService.proxyBody(
+            'GET', SpoolmanService.proxyPath('spool'))),
+      );
+      expect(seenMethod, 'POST');
+      expect(seenJson?['request_method'], 'GET');
+      expect(seenJson?['path'], '/v1/spool');
+      final unwrapped = SpoolmanService.unwrapProxyEnvelope(resp.body);
+      expect(SpoolmanService.parseSpoolListResult(unwrapped)?.map((s) => s.id),
+          [1]);
+    });
+
+    test('proxy single-spool POST via MockClient unwraps a bare object',
+        () async {
+      // Live-verified: GET /v1/spool/8 -> {"result": {...bare spool...}}.
+      Map<String, dynamic>? seenJson;
+      final client = MockClient((http.Request req) async {
+        seenJson = jsonDecode(req.body) as Map<String, dynamic>;
+        return http.Response(jsonEncode({'result': item(8)}), 200);
+      });
+      final resp = await client.post(
+        Uri.parse('http://192.168.1.50:7125/server/spoolman/proxy'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode(SpoolmanService.proxyBody(
+            'GET', SpoolmanService.proxyPath('spool/8'))),
+      );
+      expect(seenJson?['path'], '/v1/spool/8');
+      expect(seenJson?['request_method'], 'GET');
+      expect(SpoolmanService.parseSpoolResult(
+          SpoolmanService.unwrapProxyEnvelope(resp.body))?.id, 8);
+    });
+
+    test('proxy filter passthrough: query rides verbatim in the POST body',
+        () async {
+      // Live-verified: filament_id=3 filter passes through verbatim.
+      Map<String, dynamic>? seenJson;
+      final client = MockClient((http.Request req) async {
+        seenJson = jsonDecode(req.body) as Map<String, dynamic>;
+        return http.Response(jsonEncode({'result': [item(3)]}), 200);
+      });
+      final query = SpoolmanService.buildSpoolListQuery(filamentId: 3);
+      final resp = await client.post(
+        Uri.parse('http://192.168.1.50:7125/server/spoolman/proxy'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode(SpoolmanService.proxyBody(
+            'GET', SpoolmanService.proxyPath('spool'),
+            query: query)),
+      );
+      expect(seenJson?['query'], 'filament_id=3');
+      final spools = SpoolmanService.parseSpoolListResult(
+          SpoolmanService.unwrapProxyEnvelope(resp.body));
+      expect(spools?.map((s) => s.id), [3]);
     });
   });
 
-  group('filter/query building (spoolman_service.dart:93-104, 175-206)', () {
-    test('path=spool passthrough on the proxy endpoint', () {
-      final path = SpoolmanService.proxyPath('spool');
-      final uri = Uri.parse('http://192.168.1.50:7125$path');
-      expect(uri.path, '/server/spoolman/proxy');
-      expect(uri.queryParameters['path'], 'spool');
+  group('filter/query building (proxyPath /v1 body path + verbatim query)', () {
+    test('proxyPath builds the JSON body path /v1/spool', () {
+      expect(SpoolmanService.proxyPath('spool'), '/v1/spool');
     });
 
-    test('documented filters ride beside path=spool (assumption 5)', () {
-      // Plan section 1: list supports filters (`location=`,
-      // `filament_id=`, ...); listSpools (183-186) forwards them as extra
-      // proxy query params. path=spool itself is untouched.
-      final path = SpoolmanService.proxyPath(
-          'spool', {'location': 'Drybox A', 'filament_id': '3'});
-      final uri = Uri.parse('http://192.168.1.50:7125$path');
-      expect(uri.queryParameters['path'], 'spool');
-      expect(uri.queryParameters['location'], 'Drybox A');
-      expect(uri.queryParameters['filament_id'], '3');
+    test('detail path builds /v1/spool/{id}', () {
+      expect(SpoolmanService.proxyPath('spool/7'), '/v1/spool/7');
     });
 
-    test('detail path encodes the id segment', () {
-      final path = SpoolmanService.proxyPath('spool/7');
-      final uri = Uri.parse('http://192.168.1.50:7125$path');
-      expect(uri.queryParameters['path'], 'spool/7');
+    test('documented filters build a verbatim query string', () {
+      // listSpools forwards location/filament_id through the proxy `query`
+      // string untouched (live-verified filament_id=3 passthrough).
+      expect(
+        SpoolmanService.buildSpoolListQuery(
+            location: 'Drybox A', filamentId: 3),
+        'location=Drybox%20A&filament_id=3',
+      );
+      expect(
+        SpoolmanService.buildSpoolListQuery(filamentId: 3),
+        'filament_id=3',
+      );
+      expect(SpoolmanService.buildSpoolListQuery(), isNull);
+    });
+
+    test('includeArchived=true sends allow_archived=true', () {
+      // The list excludes archived server-side by default; the flag opts
+      // back in (live-verified contract §4).
+      expect(
+        SpoolmanService.buildSpoolListQuery(includeArchived: true),
+        'allow_archived=true',
+      );
+      expect(
+        SpoolmanService.buildSpoolListQuery(filamentId: 3, includeArchived: true),
+        'filament_id=3&allow_archived=true',
+      );
     });
 
     test('includeArchived=false drops archived rows; true keeps them', () {
-      // Mirror of listSpools:204-206 over real Spool objects: archived is
-      // ALWAYS filtered client-side unless includeArchived, so a server
-      // that ignores the params still shows the right list.
+      // Mirror of the listSpools client-side backstop over real Spool
+      // objects: archived is ALWAYS filtered client-side unless
+      // includeArchived, so a server that ignores the params still shows
+      // the right list.
       final spools = [
         Spool.fromJson({'id': 1, 'archived': false}),
         Spool.fromJson({'id': 2, 'archived': true}),
@@ -421,13 +587,9 @@ void main() {
       expect(
           applyArchivedFilter(spools, includeArchived: true).map((s) => s.id),
           [1, 2]);
-      // And the flag never leaks into the request URI (183-186 only send
-      // location/filament_id).
-      expect(
-          Uri.parse('http://h:7125${SpoolmanService.proxyPath('spool')}')
-              .queryParameters
-              .containsKey('includeArchived'),
-          isFalse);
+      // And the flag never leaks as a bare param: it travels as
+      // allow_archived inside the proxy query string.
+      expect(SpoolmanService.buildSpoolListQuery(), isNull);
     });
   });
 }

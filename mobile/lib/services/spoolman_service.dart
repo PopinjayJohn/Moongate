@@ -9,46 +9,49 @@ import 'printer_access_cache.dart';
 import 'printer_registry.dart';
 import 'supabase_service.dart';
 
-// ── Spoolman Phase 1 (view + select) — ASSUMED API SHAPES ────────────────────
+// ── Spoolman Phase 1 (view + select) — LIVE-VERIFIED Moonraker contract ──────
 //
-// Per the task brief, Phase 0 live-instance verification is still pending, so
-// every wire shape below is an ASSUMPTION (from docs/design/spoolman-plan.md
-// §1 + the Moonraker `[spoolman]` component docs). If the live instance
-// disagrees, the fix is small BY DESIGN:
+// Verified today against real Moonraker v0.11.0 + Spoolman 0.27.1 (live calls;
+// the previous GET-proxy + DELETE-to-clear shapes were WRONG — the proxy is
+// POST-only):
 //
-//   * ALL response parsing lives in `models/spool.dart` (`fromJson`) plus the
-//     two static helpers at the bottom of this file ([parseSpoolIdResult] and
-//     [parseSpoolListBody]). Touch only those.
-//   * ALL endpoint paths are built in exactly one place: [_spoolIdPath] and
-//     [proxyPath]. Touch only those.
+// 1. `GET /server/spoolman/spool_id` -> Moonraker envelope
+//    `{"result":{"spool_id": int|null}}`; 404/500 when unconfigured.
+// 2. `POST /server/spoolman/spool_id` JSON `{"spool_id": N}` -> 200 selects
+//    (verified no-op with current id). Clear = POST with `{}` or
+//    `{"spool_id": null}` (code-read from Moonraker
+//    `get_int("spool_id", None)` -> set_active_spool(None); NOT live-tested
+//    to avoid touching user state — marked as such).
+// 3. `POST /server/spoolman/proxy` JSON
+//    `{"request_method":"GET","path":"/v1/spool","query":"..."}` -> Moonraker
+//    envelope `{"result": <spoolman JSON>}` (verified: list,
+//    `filament_id=3` filter passthrough, single `/v1/spool/8`). Query string
+//    passes through verbatim. Writes: same shape with request_method
+//    POST/PATCH/PUT + "body":{...} (NOT live-tested; OpenAPI-authoritative,
+//    marked as such).
+// 4. Spool list default excludes archived server-side; pass
+//    `allow_archived=true` in the proxy query when includeArchived=true
+//    (keep the existing client-side archived filter as backstop).
+//    Single-spool and list items are bare Spoolman objects inside `result`.
 //
-// Assumption list (each maps 1:1 to the brief):
-//   1. GET /server/spoolman/spool_id answers 200 with
-//      {"result": {"spool_id": <int|null>}} when `[spoolman]` is configured,
-//      and 404/500 when it is not (or Moonraker is too old). The `spool_id`
-//      key is present even when no spool is active (value null); the probe
-//      ([spoolSupported]) therefore checks for the KEY, not a non-null value.
-//   2. POST /server/spoolman/spool_id with JSON body {"spool_id": N} selects
-//      a spool (2xx = accepted); DELETE /server/spoolman/spool_id clears the
-//      active spool (2xx = accepted).
-//   3. GET /server/spoolman/proxy?path=spool answers 200 with either
-//      {"result": [...]} or a bare [...] (both accepted by
-//      [parseSpoolListBody]); each item carries id, filament {name, vendor
-//      {name}, material, colors/color, diameter, density}, remaining_weight,
-//      used_weight, location, lot_nr, comment, archived (all optional except
-//      id — see spool.dart).
-//   4. GET /server/spoolman/proxy?path=spool/{id} answers 200 with a single
-//      spool object in the same item shape (wrapped in {"result": …} or bare).
-//   5. List filters travel as extra query params on the proxy URL
-//      (`path=spool&location=…&filament_id=…`) and Moonraker forwards them to
-//      Spoolman. [listSpools] ALSO filters archived client-side
-//      (`includeArchived`), so a server that ignores the params still shows
-//      the right list.
+// Isolation points (if Spoolman changes shape, touch only these):
+//   * Response parsing: `models/spool.dart` (`fromJson`) plus the static
+//     helpers at the bottom of this file ([parseSpoolIdResult],
+//     [parseSpoolListBody]/[parseSpoolListResult], [unwrapProxyEnvelope]).
+//   * Endpoint/body paths: [_spoolIdPath], [_proxyPath], [proxyPath] (JSON
+//     body path `/v1/...`), [proxyBody], [buildSpoolListQuery].
+//
+// PROVISIONAL (narrowed — everything else above is live-verified):
+//   * Clear path (POST `{}`/`{"spool_id": null}`): code-read only, NOT
+//     live-tested ([clearActiveSpool]).
+//   * Write methods via the proxy (POST/PATCH/PUT + `body`): OpenAPI-
+//     authoritative, NOT live-tested ([proxyWrite]).
 //
 // Transport (NOT assumed — mirrors every other supplement, e.g.
 // print_control_service.dart): LAN-first, then tunnel. On LAN no
 // `Authorization` header is sent (Moonraker trusts the subnet); on the tunnel
-// `Authorization: Bearer <token>` gates the auth proxy. LAN-only printers
+// `Authorization: Bearer <token>` gates the auth proxy — including on tunnel
+// POSTs, because Moonraker auth is transport-level. LAN-only printers
 // (`lanOnly`, incl. Direct `lan-…` ids) go LAN-only with no token and no
 // Supabase call. The per-printer connection resolves registry-live each call
 // (live `lanOnly` flag + stored `lanUrl`, mDNS discovery first), so a
@@ -90,20 +93,68 @@ class SpoolmanService {
   /// Moonraker `[spoolman]` active-spool endpoint.
   static const String _spoolIdPath = '/server/spoolman/spool_id';
 
-  /// Build a Spoolman REST passthrough URL: `proxy?path=<spoolPath>` plus any
-  /// extra query params (Spoolman-side filters). [spoolPath] is `spool` for
-  /// the list or `spool/{id}` for one spool; each `/`-separated segment is
-  /// URI-encoded individually so the separator survives (encoding the whole
-  /// path at once would turn `spool/5` into `spool%2F5`). [extra] values are
-  /// URI-encoded. Only caller of the `proxy?path=` shape — see header.
-  static String proxyPath(String spoolPath, [Map<String, String>? extra]) {
-    final encoded =
-        spoolPath.split('/').map(Uri.encodeComponent).join('/');
-    final buf = StringBuffer('/server/spoolman/proxy?path=$encoded');
-    extra?.forEach((k, v) {
-      buf.write('&${Uri.encodeComponent(k)}=${Uri.encodeComponent(v)}');
-    });
-    return buf.toString();
+  /// Moonraker `[spoolman]` POST-only JSON proxy endpoint.
+  static const String _proxyPath = '/server/spoolman/proxy';
+
+  /// Build the Spoolman REST path for the proxy JSON body: `/v1/...`.
+  /// [spoolPath] is `spool` for the list or `spool/{id}` for one spool (a
+  /// leading `/` or `v1/` prefix is tolerated). This is a JSON string field,
+  /// NOT a URL query — no URI-encoding is applied. Only caller of the
+  /// `/v1/...` body-path shape — see header.
+  static String proxyPath(String spoolPath) {
+    var p = spoolPath.trim();
+    while (p.startsWith('/')) {
+      p = p.substring(1);
+    }
+    if (p.startsWith('v1/')) {
+      return '/$p';
+    }
+    return '/v1/$p';
+  }
+
+  /// Build the JSON body for `POST /server/spoolman/proxy`. [requestMethod]
+  /// is the Spoolman-side verb (`GET` for reads; `POST`/`PATCH`/`PUT` for
+  /// writes — writes NOT live-tested, see header). [path] is the `/v1/...`
+  /// body path from [proxyPath]. [query] is the verbatim Spoolman query
+  /// string (e.g. `filament_id=3&allow_archived=true`); null/empty omits the
+  /// key. [body] is the Spoolman-side write payload; null omits the key.
+  /// Static + visible for testing without a live printer.
+  static Map<String, dynamic> proxyBody(
+    String requestMethod,
+    String path, {
+    String? query,
+    Map<String, dynamic>? body,
+  }) {
+    final map = <String, dynamic>{
+      'request_method': requestMethod,
+      'path': path,
+    };
+    if (query != null && query.isNotEmpty) map['query'] = query;
+    if (body != null) map['body'] = body;
+    return map;
+  }
+
+  /// Build the verbatim Spoolman query string for the spool list. Server-side
+  /// filters ([location], [filamentId]) ride through the proxy untouched;
+  /// `allow_archived=true` is sent when [includeArchived] because the list
+  /// excludes archived server-side by default. Returns null when there is
+  /// nothing to send (so [proxyBody] omits the `query` key). Static + visible
+  /// for testing without a live printer.
+  static String? buildSpoolListQuery({
+    String? location,
+    int? filamentId,
+    bool includeArchived = false,
+  }) {
+    final params = <String, String>{
+      if (location != null && location.isNotEmpty) 'location': location,
+      if (filamentId != null) 'filament_id': '$filamentId',
+      if (includeArchived) 'allow_archived': 'true',
+    };
+    if (params.isEmpty) return null;
+    return params.entries
+        .map((e) =>
+            '${Uri.encodeComponent(e.key)}=${Uri.encodeComponent(e.value)}')
+        .join('&');
   }
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -169,12 +220,64 @@ class SpoolmanService {
     return parseSpoolIdResult(result);
   }
 
-  /// The spool list, all shape assumptions isolated in [parseSpoolListBody].
-  /// Server-side filters ([location], [filamentId]) ride as proxy query
-  /// params (assumption 5); archived spools are ALWAYS filtered client-side
-  /// too unless [includeArchived], so a server that ignores the params still
-  /// shows the right list. Null when every path failed; empty when the
-  /// printer simply has no (matching) spools.
+  /// POST helper for the Spoolman proxy: sends [proxyBody] to
+  /// `POST /server/spoolman/proxy` over the LAN-first/tunnel ladder and
+  /// returns the UNWRAPPED `result` (Moonraker envelope stripped once,
+  /// centrally). Null when every path failed or the envelope mismatches.
+  /// [requestMethod] is the Spoolman-side verb, [path] the `/v1/...` body
+  /// path, [query] the verbatim query string, [body] the write payload.
+  Future<dynamic> proxyJson(
+    String requestMethod,
+    String path, {
+    String? query,
+    Map<String, dynamic>? body,
+    PrinterConfig? printer,
+  }) async {
+    final p = _for(printer);
+    return _viaLanThenTunnel<dynamic>(
+      p,
+      (base, token, isLan) async {
+        try {
+          final uri = Uri.parse('$base$_proxyPath');
+          final headers = <String, String>{'Content-Type': 'application/json'};
+          if (!isLan) headers['Authorization'] = 'Bearer $token';
+          final resp = await http
+              .post(uri,
+                  headers: headers,
+                  body: jsonEncode(proxyBody(requestMethod, path,
+                      query: query, body: body)))
+              .timeout(Duration(seconds: isLan ? 4 : 12));
+          if (resp.statusCode != 200) return null;
+          return unwrapProxyEnvelope(resp.body);
+        } catch (_) {
+          return null;
+        }
+      },
+    );
+  }
+
+  /// Write path for future Spoolman-API mutations through the proxy
+  /// (request_method POST/PATCH/PUT + `body`). Returns the unwrapped result.
+  /// NOT live-tested (OpenAPI-authoritative) — see header. NOTE: spool select
+  /// does NOT go through here; [setActiveSpool]/[clearActiveSpool] stay on
+  /// the dedicated `spool_id` endpoint.
+  Future<dynamic> proxyWrite(
+    String requestMethod,
+    String path, {
+    String? query,
+    Map<String, dynamic>? body,
+    PrinterConfig? printer,
+  }) =>
+      proxyJson(requestMethod, path,
+          query: query, body: body, printer: printer ?? config);
+
+  /// The spool list via `POST proxy` (`GET /v1/spool` + verbatim query).
+  /// Server-side filters ([location], [filamentId]) ride in the proxy `query`
+  /// string; `allow_archived=true` rides there too when [includeArchived]
+  /// (the list excludes archived server-side by default). Archived spools
+  /// are ALSO filtered client-side unless [includeArchived], so a server
+  /// that ignores the params still shows the right list. Null when every
+  /// path failed; empty when the printer simply has no (matching) spools.
   Future<List<Spool>?> listSpools(
     [
     PrinterConfig? printer, {
@@ -182,64 +285,25 @@ class SpoolmanService {
     int? filamentId,
     bool includeArchived = false,
   ]) async {
-    final p = _for(printer);
-    final extra = <String, String>{
-      if (location != null && location.isNotEmpty) 'location': location,
-      if (filamentId != null) 'filament_id': '$filamentId',
-    };
-    final spools = await _viaLanThenTunnel<List<Spool>>(
-      p,
-      (base, token, isLan) async {
-        try {
-          final uri = Uri.parse('$base${proxyPath('spool', extra)}');
-          final resp = await http
-              .get(uri,
-                  headers:
-                      isLan ? null : {'Authorization': 'Bearer $token'})
-              .timeout(Duration(seconds: isLan ? 4 : 12));
-          if (resp.statusCode != 200) return null;
-          return parseSpoolListBody(resp.body);
-        } catch (_) {
-          return null;
-        }
-      },
+    final query = buildSpoolListQuery(
+      location: location,
+      filamentId: filamentId,
+      includeArchived: includeArchived,
     );
+    final result = await proxyJson('GET', proxyPath('spool'),
+        query: query, printer: printer ?? config);
+    final spools = parseSpoolListResult(result);
     if (spools == null) return null;
     if (includeArchived) return spools;
     return spools.where((s) => !s.archived).toList();
   }
 
-  /// One spool's detail. Null when the fetch failed or the id is unknown.
+  /// One spool's detail via `POST proxy` (`GET /v1/spool/{id}`). Null when
+  /// the fetch failed or the id is unknown.
   Future<Spool?> getSpool(int id, [PrinterConfig? printer]) async {
-    final p = _for(printer);
-    return _viaLanThenTunnel<Spool>(
-      p,
-      (base, token, isLan) async {
-        try {
-          final uri = Uri.parse('$base${proxyPath('spool/$id')}');
-          final resp = await http
-              .get(uri,
-                  headers:
-                      isLan ? null : {'Authorization': 'Bearer $token'})
-              .timeout(Duration(seconds: isLan ? 4 : 12));
-          if (resp.statusCode != 200) return null;
-          final body = jsonDecode(resp.body);
-          final Map<String, dynamic>? obj;
-          if (body is Map<String, dynamic> &&
-              body['result'] is Map<String, dynamic>) {
-            obj = body['result'] as Map<String, dynamic>;
-          } else if (body is Map<String, dynamic>) {
-            obj = body;
-          } else {
-            return null;
-          }
-          final spool = Spool.fromJson(obj);
-          return spool.id >= 0 ? spool : null;
-        } catch (_) {
-          return null;
-        }
-      },
-    );
+    final result = await proxyJson('GET', proxyPath('spool/$id'),
+        printer: printer ?? config);
+    return parseSpoolResult(result);
   }
 
   /// Select spool [id] as this printer's active spool
@@ -266,8 +330,14 @@ class SpoolmanService {
     return ok ?? false;
   }
 
-  /// Clear this printer's active spool (DELETE `spool_id`). True once
-  /// Moonraker accepts it.
+  /// Clear this printer's active spool (POST `spool_id` with
+  /// `{"spool_id": null}`). True once Moonraker accepts it.
+  ///
+  /// PROVISIONAL — code-read only, NOT live-tested (deliberately, to avoid
+  /// touching user state): Moonraker reads the key with
+  /// `get_int("spool_id", None)` and calls `set_active_spool(None)`, so an
+  /// explicit null (or, equivalently, `{}`) clears. Re-verify live before
+  /// relying on the exact payload.
   Future<bool> clearActiveSpool([PrinterConfig? printer]) async {
     final p = _for(printer);
     final ok = await _viaLanThenTunnel<bool>(
@@ -275,10 +345,11 @@ class SpoolmanService {
       (base, token, isLan) async {
         try {
           final uri = Uri.parse('$base$_spoolIdPath');
+          final headers = <String, String>{'Content-Type': 'application/json'};
+          if (!isLan) headers['Authorization'] = 'Bearer $token';
           final resp = await http
-              .delete(uri,
-                  headers:
-                      isLan ? null : {'Authorization': 'Bearer $token'})
+              .post(uri,
+                  headers: headers, body: jsonEncode(clearPayload()))
               .timeout(Duration(seconds: isLan ? 4 : 12));
           // null (not false) on non-2xx so the next path is still tried.
           return _isSuccess(resp.statusCode) ? true : null;
@@ -292,6 +363,14 @@ class SpoolmanService {
 
   // ── Parsing (single place per shape — see header) ─────────────────────────
 
+  /// Payload for [clearActiveSpool]: `{"spool_id": null}`.
+  ///
+  /// PROVISIONAL — code-read only, NOT live-tested: Moonraker reads the key
+  /// with `get_int("spool_id", None)` and calls `set_active_spool(None)`,
+  /// so an explicit null (or, equivalently, `{}`) clears. Static + visible
+  /// for testing without touching live user state.
+  static Map<String, dynamic> clearPayload() => {'spool_id': null};
+
   /// Parse the `result` map of GET `spool_id` into the active spool id.
   /// Returns null when no spool is active OR the shape mismatches (both are
   /// best-effort nulls by design). Static + visible for testing without a
@@ -303,28 +382,73 @@ class SpoolmanService {
     return null;
   }
 
-  /// Parse a spool-list response body: either `{"result": [...]}` or a bare
-  /// `[...]`. Returns null on any shape mismatch (so the caller tries the
-  /// next path), an empty list when the printer simply has no spools. Items
-  /// that are not objects are skipped; an item without an `id` parses to
-  /// `id: -1` (see [Spool.fromJson]) and is dropped here. Static + visible
-  /// for testing without a live printer.
-  static List<Spool>? parseSpoolListBody(String body) {
+  /// Strip the Moonraker proxy envelope once, centrally: parse [body] and
+  /// return the `result` value (bare Spoolman JSON — a List for the spool
+  /// list, a Map for one spool). Returns null on any shape mismatch (so the
+  /// caller tries the next path). Never throws. Static + visible for testing
+  /// without a live printer.
+  static dynamic unwrapProxyEnvelope(String body) {
     try {
       final decoded = jsonDecode(body);
-      final List<dynamic> list;
-      if (decoded is Map<String, dynamic> && decoded['result'] is List) {
-        list = decoded['result'] as List<dynamic>;
-      } else if (decoded is List) {
-        list = decoded;
-      } else {
-        return null;
-      }
-      return list
+      if (decoded is! Map<String, dynamic>) return null;
+      if (!decoded.containsKey('result')) return null;
+      return decoded['result'];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Parse the UNWRAPPED spool-list result (a List of bare Spoolman objects,
+  /// as returned by [proxyJson]) into spools. Returns null when [result] is
+  /// not a List (so the caller tries the next path), an empty list when the
+  /// printer simply has no spools. Items that are not objects are skipped;
+  /// an item without an `id` parses to `id: -1` (see [Spool.fromJson]) and is
+  /// dropped here. Static + visible for testing without a live printer.
+  static List<Spool>? parseSpoolListResult(dynamic result) {
+    if (result is! List) return null;
+    try {
+      return result
           .whereType<Map<String, dynamic>>()
           .map(Spool.fromJson)
           .where((s) => s.id >= 0)
           .toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Parse a spool-list response body: either `{"result": [...]}` or a bare
+  /// `[...]`. Kept for tolerance/tests: unwraps the envelope (when present)
+  /// then delegates to [parseSpoolListResult]. Returns null on any shape
+  /// mismatch (so the caller tries the next path), an empty list when the
+  /// printer simply has no spools. Static + visible for testing without a
+  /// live printer.
+  static List<Spool>? parseSpoolListBody(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      final dynamic result;
+      if (decoded is Map<String, dynamic> && decoded['result'] is List) {
+        result = decoded['result'];
+      } else if (decoded is List) {
+        result = decoded;
+      } else {
+        return null;
+      }
+      return parseSpoolListResult(result);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Parse the UNWRAPPED single-spool result (a bare Spoolman object, as
+  /// returned by [proxyJson]) into a spool. Null when [result] is not a Map
+  /// or the id gate fails. Never throws. Static + visible for testing
+  /// without a live printer.
+  static Spool? parseSpoolResult(dynamic result) {
+    try {
+      if (result is! Map<String, dynamic>) return null;
+      final spool = Spool.fromJson(result);
+      return spool.id >= 0 ? spool : null;
     } catch (_) {
       return null;
     }
