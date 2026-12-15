@@ -916,8 +916,8 @@ void main() {
         'https://host/other/8',
       ]) {
         expect(() => parseScannedSpoolId(raw), returnsNormally,
-            reason: '$raw');
-        expect(parseScannedSpoolId(raw), isNull, reason: '$raw');
+            reason: raw);
+        expect(parseScannedSpoolId(raw), isNull, reason: raw);
       }
     });
 
