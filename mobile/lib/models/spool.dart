@@ -122,6 +122,26 @@ class Spool {
   String get vendorName => filament?.vendor?.name ?? '';
 }
 
+/// Parse a scanned spool-QR payload into a Spoolman spool id.
+///
+/// Spoolman label QR content varies by template, so this is liberal:
+/// a bare integer (`"42"`, whitespace tolerated) or a URL (or any string)
+/// whose path ends in `/spool/<id>` (e.g.
+/// `https://spoolman.example/spool/8`, trailing slash / query tolerated).
+/// Returns null when nothing parses. Never throws.
+int? parseScannedSpoolId(String raw) {
+  try {
+    final t = raw.trim();
+    if (t.isEmpty) return null;
+    if (RegExp(r'^\d+$').hasMatch(t)) return int.tryParse(t);
+    final m = RegExp(r'/spool/(\d+)', caseSensitive: false).firstMatch(t);
+    if (m != null) return int.tryParse(m.group(1)!);
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Accept a JSON list of strings, a single string, or Spoolman v0.27's
 /// bare-hex `color_hex` (e.g. "615E5E"); anything else is [].
 List<String> _stringList(dynamic raw) {

@@ -90,6 +90,13 @@ List<Spool> applyArchivedFilter(List<Spool> spools,
         {bool includeArchived = false}) =>
     includeArchived ? spools : spools.where((s) => !s.archived).toList();
 
+// ── Phase 3 QR scan-id contract (real static) ─────────────────────────────
+// The QR parse contract runs against the REAL static
+// (models/spool.dart `parseScannedSpoolId`, landed by the sibling after this
+// mirror was written). QR-CONTENT-FORMAT stays provisional: Spoolman label
+// templates vary, so only the bare-id and ".../spool/<id>" URL forms are
+// pinned.
+
 // ── Phase 2 write-guard mirror ─────────────────────────────────────────────
 //
 // The Phase 2 groups below run against the REAL statics
@@ -877,6 +884,70 @@ void main() {
       );
       expect(
           SpoolmanService.parseFilamentListResult(['nope', 42]), isEmpty);
+    });
+  });
+
+  group('PROVISIONAL: Phase 3 QR scan-to-spool + filament reassign', () {
+    // Scan-miss handling is UI-side (sheet stays open / shows a notice);
+    // only the parse contract + the update body contract are pinned here.
+    // QR-CONTENT-FORMAT is provisional: Spoolman label templates vary, so
+    // only the bare-id and ".../spool/<id>" URL forms are pinned.
+
+    test('bare id parses; whitespace-padded and leading zeros ok', () {
+      expect(parseScannedSpoolId('8'), 8);
+      expect(parseScannedSpoolId('  8  '), 8);
+      expect(parseScannedSpoolId('008'), 8);
+      expect(parseScannedSpoolId('\t42\n'), 42);
+    });
+
+    test('spool URL parses, incl. query/fragment/trailing slash', () {
+      expect(parseScannedSpoolId('https://spoolman.local/spool/8'), 8);
+      expect(parseScannedSpoolId('http://pi:7912/spool/8'), 8);
+      expect(parseScannedSpoolId('https://host/spool/8?foo=bar'), 8);
+      expect(parseScannedSpoolId('https://host/spool/8#frag'), 8);
+      expect(parseScannedSpoolId('https://host/spool/8/'), 8);
+      expect(parseScannedSpoolId('  https://host/spool/008  '), 8);
+    });
+
+    test('garbage/empty/negative/float/bare-spool -> null, never throws', () {
+      for (final raw in [
+        '',
+        '   ',
+        'garbage',
+        'spool',
+        '-3',
+        '8.5',
+        '3.0',
+        '/spool/',
+        'https://host/spool/',
+        'https://host/spool/abc',
+        'https://host/other/8',
+      ]) {
+        expect(() => parseScannedSpoolId(raw), returnsNormally,
+            reason: '$raw');
+        expect(parseScannedSpoolId(raw), isNull, reason: '$raw');
+      }
+    });
+
+    test('filament reassign: changed filament_id included (real body)', () {
+      // Real SpoolmanService.spoolUpdateBody sends only non-null fields;
+      // the sheet passes filamentId only when the picker changed it.
+      expect(SpoolmanService.spoolUpdateBody(filamentId: 3),
+          {'filament_id': 3});
+      expect(
+        SpoolmanService.spoolUpdateBody(location: 'Drybox A', filamentId: 3),
+        {'location': 'Drybox A', 'filament_id': 3},
+      );
+    });
+
+    test('filament unchanged: no filament_id key (real body omits null)', () {
+      // An unchanged picker yields null -> the key must be absent so the
+      // PATCH never overwrites the spool's filament server-side.
+      final body = SpoolmanService.spoolUpdateBody(location: 'Drybox A');
+      expect(body.containsKey('filament_id'), isFalse);
+      expect(body, {'location': 'Drybox A'});
+      expect(SpoolmanService.spoolUpdateBody().containsKey('filament_id'),
+          isFalse);
     });
   });
 }

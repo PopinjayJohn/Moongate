@@ -5,11 +5,14 @@ import '../../models/printer_config.dart';
 import '../../models/spool.dart';
 import '../../services/spoolman_service.dart';
 import '../../widgets/app_icons.dart';
+import '../../widgets/qr_scanner_sheet.dart';
 import 'spool_edit_sheet.dart';
 
-/// The per-printer spool sheet (Phase 2 — view + select + edit + create):
-/// Spoolman's spools for this printer, driven through Moonraker's `[spoolman]`
-/// endpoints. Opened from the spool button on a dashboard tile
+/// The per-printer spool sheet (Phase 2 — view + select + edit + create;
+/// Phase 3 — QR scan-to-spool via the shared scanner in
+/// `widgets/qr_scanner_sheet.dart` + filament reassignment in the edit
+/// sheet): Spoolman's spools for this printer, driven through Moonraker's
+/// `[spoolman]` endpoints. Opened from the spool button on a dashboard tile
 /// ([TileSpoolButton]). Shows the active spool card on top (filament, vendor,
 /// material, remaining weight, location), then a searchable/filterable spool
 /// list: tap selects (with confirm), a pencil edits one spool in place
@@ -269,6 +272,88 @@ class _SpoolSheetState extends State<_SpoolSheet> {
     );
   }
 
+  /// Scan action (header QR button): scan -> [parseScannedSpoolId] ->
+  /// [SpoolmanService.getSpool] -> confirm dialog with the filament summary
+  /// + Set-active action; an unparseable payload or an unknown id surfaces
+  /// a sheet-local error (SnackBar, hardcoded English until gen-l10n is
+  /// available — see the TODO(l10n) convention note at [_fmtWeight]).
+  Future<void> _scan() async {
+    if (_busy || _loading) return;
+    final raw = await showQrScannerSheet(context);
+    if (raw == null || raw.isEmpty || !mounted) return;
+    final id = parseScannedSpoolId(raw);
+    if (id == null) {
+      // TODO(l10n): add a real `spoolScanUnparseable` key once gen-l10n is
+      // available on a dev machine; hardcoded English meanwhile.
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+            content: Text('Could not read a spool id from that QR code.')),
+      );
+      return;
+    }
+    setState(() => _busy = true);
+    Spool? found;
+    try {
+      found = await _service.getSpool(id);
+    } catch (_) {
+      found = null;
+    }
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (found == null) {
+      // TODO(l10n): add a real `spoolScanNotFound` key once gen-l10n is
+      // available on a dev machine; hardcoded English meanwhile.
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('Spool #$id not found on this printer.')),
+      );
+      return;
+    }
+    final spool = found;
+    if (spool.id == _activeId || !mounted) return;
+    // TODO(l10n): add real `spoolUseTitle` / `spoolSetActive` keys once
+    // gen-l10n is available on a dev machine; hardcoded English meanwhile
+    // (mirrors [_select]).
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Use this spool?'),
+        content: Text('${spool.displayName}\n${_rowSubtitle(spool)}'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(AppLocalizations.of(ctx).commonCancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Set active'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _busy = true;
+      _busyId = spool.id;
+    });
+    final done = await _service.setActiveSpool(spool.id);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _busyId = null;
+    });
+    if (done) {
+      await _load();
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('Spool selected')),
+      );
+    } else if (mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text(AppLocalizations.of(context).queueFailed)),
+      );
+    }
+  }
+
   /// Header "+": filament picker + detail form, then offer to set the new
   /// spool active on success.
   Future<void> _create() async {
@@ -357,6 +442,13 @@ class _SpoolSheetState extends State<_SpoolSheet> {
                       visualDensity: VisualDensity.compact,
                       onSelected: (v) =>
                           setState(() => _showArchived = v),
+                    ),
+                    IconButton(
+                      icon: const Icon(AppIcons.qr_code_scanner),
+                      // No generated getter yet (no Flutter toolchain here to
+                      // run gen-l10n): hardcoded English meanwhile.
+                      tooltip: 'Scan spool QR',
+                      onPressed: (_loading || _busy) ? null : _scan,
                     ),
                     IconButton(
                       icon: const Icon(AppIcons.add),

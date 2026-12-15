@@ -10,6 +10,11 @@ import '../../widgets/app_icons.dart';
 /// contract — each call site is a single isolated expression so a signature
 /// drift means touching one line, not the form logic:
 ///
+/// Phase 3: the edit sheet also reassigns the filament (same searchable
+/// picker as the create flow — the shared [_FilamentPicker] below, also
+/// exposed modally via [showFilamentPickerSheet]), sent as filament_id on
+/// save only when changed.
+///
 /// - `updateSpool(id, {remainingWeight, usedWeight, location, lotNr, comment,
 ///   archived, filamentId, price, initialWeight, spoolWeight}) -> Future<bool>`
 /// - `createSpool({required filamentId, initialWeight, remainingWeight,
@@ -24,8 +29,9 @@ import '../../widgets/app_icons.dart';
 
 // ── Edit ────────────────────────────────────────────────────────────────────
 
-/// Edit [spool] (remaining weight, location, lot, comment, archived flag).
-/// Returns true when the caller should refresh its list (a save went through).
+/// Edit [spool] (filament, remaining weight, location, lot, comment,
+/// archived flag). Returns true when the caller should refresh its list
+/// (a save went through).
 Future<bool?> showSpoolEditSheet(
   BuildContext context,
   SpoolmanService service,
@@ -55,6 +61,7 @@ class _SpoolEditSheetState extends State<_SpoolEditSheet> {
   late final TextEditingController _lotCtl;
   late final TextEditingController _commentCtl;
   late bool _archived;
+  SpoolFilament? _filament;
 
   String? _remainingErr;
   String? _locationErr;
@@ -73,6 +80,7 @@ class _SpoolEditSheetState extends State<_SpoolEditSheet> {
     _lotCtl = TextEditingController(text: s.lotNr);
     _commentCtl = TextEditingController(text: s.comment);
     _archived = s.archived;
+    _filament = s.filament;
   }
 
   @override
@@ -112,11 +120,18 @@ class _SpoolEditSheetState extends State<_SpoolEditSheet> {
     final lotChanged = lot != s.lotNr;
     final commentChanged = comment != s.comment;
     final archivedChanged = _archived != s.archived;
+    // Filament reassignment: only send filament_id when the picked catalogue
+    // entry differs (and carries a real id — see _filamentId).
+    final origFilamentId = s.filament?.id ?? -1;
+    final newFilamentId = _filamentIdOrNull(_filament);
+    final filamentChanged =
+        newFilamentId != null && newFilamentId != origFilamentId;
     if (!remainingChanged &&
         !locationChanged &&
         !lotChanged &&
         !commentChanged &&
-        !archivedChanged) {
+        !archivedChanged &&
+        !filamentChanged) {
       Navigator.pop(context, false);
       return;
     }
@@ -132,6 +147,7 @@ class _SpoolEditSheetState extends State<_SpoolEditSheet> {
         lotNr: lotChanged ? lot : null,
         comment: commentChanged ? comment : null,
         archived: archivedChanged ? _archived : null,
+        filamentId: filamentChanged ? newFilamentId : null,
       );
     } catch (_) {
       ok = false;
@@ -147,9 +163,31 @@ class _SpoolEditSheetState extends State<_SpoolEditSheet> {
     }
   }
 
+  /// Filament row action: open the same searchable filament picker the
+  /// create flow uses, and stage the choice (sent as filament_id on save).
+  Future<void> _pickFilament() async {
+    if (_saving) return;
+    final picked = await showFilamentPickerSheet(
+      context,
+      widget.service,
+      selected: _filament,
+    );
+    if (picked != null && mounted) {
+      setState(() => _filament = picked);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final filament = _filament;
+    final filamentDetail = filament == null
+        ? ''
+        : [
+            filament.vendor?.name ?? '',
+            filament.material,
+            _fmtDiameter(filament.diameter),
+          ].where((p) => p.isNotEmpty).join(' · ');
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SafeArea(
@@ -172,6 +210,31 @@ class _SpoolEditSheetState extends State<_SpoolEditSheet> {
                     theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
               ),
               const SizedBox(height: 12),
+              // TODO(l10n): `spoolFilament` key; hardcoded meanwhile.
+              // Tapping opens the same searchable filament picker the create
+              // flow uses; the choice rides as filament_id on save.
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: _ColorDot(colors: filament?.colors ?? const []),
+                title: Text(
+                  (filament?.name.isNotEmpty ?? false)
+                      ? filament!.name
+                      : 'Filament',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: filamentDetail.isEmpty ? null : Text(filamentDetail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: theme.hintColor)),
+                trailing: Icon(AppIcons.chevron_right,
+                    color: theme.hintColor),
+                enabled: !_saving,
+                onTap: _saving ? null : _pickFilament,
+              ),
+              const SizedBox(height: 4),
               TextField(
                 controller: _remainingCtl,
                 keyboardType:
@@ -301,12 +364,6 @@ class _SpoolCreateSheetState extends State<_SpoolCreateSheet> {
   /// 0 = filament picker, 1 = detail form.
   int _step = 0;
 
-  List<SpoolFilament>? _filaments;
-  bool _loadingFilaments = true;
-  bool _filamentsError = false;
-  String _query = '';
-  final TextEditingController _searchCtl = TextEditingController();
-
   SpoolFilament? _picked;
 
   final TextEditingController _initialCtl = TextEditingController();
@@ -329,14 +386,7 @@ class _SpoolCreateSheetState extends State<_SpoolCreateSheet> {
   bool _saving = false;
 
   @override
-  void initState() {
-    super.initState();
-    _loadFilaments();
-  }
-
-  @override
   void dispose() {
-    _searchCtl.dispose();
     _initialCtl.dispose();
     _remainingCtl.dispose();
     _spoolWeightCtl.dispose();
@@ -345,43 +395,6 @@ class _SpoolCreateSheetState extends State<_SpoolCreateSheet> {
     _commentCtl.dispose();
     _priceCtl.dispose();
     super.dispose();
-  }
-
-  Future<void> _loadFilaments() async {
-    setState(() {
-      _loadingFilaments = true;
-      _filamentsError = false;
-    });
-    try {
-      // Sibling contract — single call site for listFilaments.
-      final filaments = await widget.service.listFilaments();
-      if (!mounted) return;
-      setState(() {
-        _loadingFilaments = false;
-        if (filaments == null) {
-          _filamentsError = true;
-        } else {
-          _filaments = filaments;
-        }
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _loadingFilaments = false;
-        _filamentsError = true;
-      });
-    }
-  }
-
-  List<SpoolFilament> get _visibleFilaments {
-    final all = _filaments ?? const <SpoolFilament>[];
-    final q = _query.trim().toLowerCase();
-    if (q.isEmpty) return all;
-    return all.where((f) {
-      final hay =
-          '${f.name} ${f.vendor?.name ?? ''} ${f.material}'.toLowerCase();
-      return hay.contains(q);
-    }).toList();
   }
 
   void _pick(SpoolFilament f) {
@@ -519,137 +532,17 @@ class _SpoolCreateSheetState extends State<_SpoolCreateSheet> {
                 ),
               ),
               Flexible(
-                child: _step == 0 ? _pickerBody(theme) : _formBody(theme),
+                child: _step == 0
+                    ? _FilamentPicker(
+                        service: widget.service,
+                        onPicked: _pick,
+                      )
+                    : _formBody(theme),
               ),
             ],
           ),
         ),
       ),
-    );
-  }
-
-  Widget _pickerBody(ThemeData theme) {
-    const physics = AlwaysScrollableScrollPhysics();
-    if (_loadingFilaments) {
-      return const ListView(
-        physics: physics,
-        shrinkWrap: true,
-        children: [
-          Padding(
-            padding: EdgeInsets.symmetric(vertical: 28),
-            child: Center(child: CircularProgressIndicator()),
-          ),
-        ],
-      );
-    }
-    if (_filamentsError) {
-      return ListView(
-        physics: physics,
-        shrinkWrap: true,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  // TODO(l10n): `spoolFilamentsFailed` key; hardcoded meanwhile.
-                  'Could not load filaments.',
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: theme.colorScheme.error),
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton(
-                  onPressed: _loadFilaments,
-                  // TODO(l10n): reuse common `retry`; hardcoded meanwhile.
-                  child: const Text('Retry'),
-                ),
-              ],
-            ),
-          ),
-        ],
-      );
-    }
-    final visible = _visibleFilaments;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-          child: TextField(
-            controller: _searchCtl,
-            decoration: InputDecoration(
-              isDense: true,
-              border: const OutlineInputBorder(),
-              // TODO(l10n): `spoolSearchFilaments` key; hardcoded meanwhile.
-              hintText: 'Search filaments',
-              suffixIcon: _query.isEmpty
-                  ? null
-                  : IconButton(
-                      icon: const Icon(AppIcons.clear),
-                      onPressed: () {
-                        _searchCtl.clear();
-                        setState(() => _query = '');
-                      },
-                    ),
-            ),
-            onChanged: (v) => setState(() => _query = v),
-          ),
-        ),
-        Flexible(
-          child: visible.isEmpty
-              ? ListView(
-                  physics: physics,
-                  shrinkWrap: true,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-                      child: Text(
-                        // TODO(l10n): `spoolNoFilaments` key; hardcoded meanwhile.
-                        'No filaments found',
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: theme.hintColor),
-                      ),
-                    ),
-                  ],
-                )
-              : ListView.builder(
-                  physics: physics,
-                  shrinkWrap: true,
-                  padding: EdgeInsets.zero,
-                  itemCount: visible.length,
-                  itemBuilder: (context, i) {
-                    final f = visible[i];
-                    final detail = [
-                      f.vendor?.name ?? '',
-                      f.material,
-                      _fmtDiameter(f.diameter),
-                    ].where((p) => p.isNotEmpty).join(' · ');
-                    return ListTile(
-                      dense: true,
-                      leading: _ColorDot(colors: f.colors),
-                      title: Text(
-                        f.name.isNotEmpty ? f.name : 'Filament',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium
-                            ?.copyWith(fontWeight: FontWeight.w500),
-                      ),
-                      subtitle: detail.isEmpty
-                          ? null
-                          : Text(detail,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall
-                                  ?.copyWith(color: theme.hintColor)),
-                      trailing: Icon(AppIcons.chevron_right,
-                          color: theme.hintColor),
-                      onTap: () => _pick(f),
-                    );
-                  },
-                ),
-        ),
-      ],
     );
   }
 
@@ -784,6 +677,254 @@ class _SpoolCreateSheetState extends State<_SpoolCreateSheet> {
   }
 }
 
+// ── Shared filament picker ──────────────────────────────────────────────────
+
+/// Searchable filament picker shared by the create flow (step 0, inline)
+/// and the edit sheet's filament row ([showFilamentPickerSheet], modal).
+/// Same loading/error/empty states and row layout in both places; the choice
+/// is returned via [onPicked]. All strings hardcoded English until gen-l10n
+/// is available on a dev machine (no Flutter toolchain here) — see the
+/// TODO(l10n) notes below.
+class _FilamentPicker extends StatefulWidget {
+  final SpoolmanService service;
+  final ValueChanged<SpoolFilament> onPicked;
+
+  const _FilamentPicker({
+    required this.service,
+    required this.onPicked,
+  });
+
+  @override
+  State<_FilamentPicker> createState() => _FilamentPickerState();
+}
+
+class _FilamentPickerState extends State<_FilamentPicker> {
+  List<SpoolFilament>? _filaments;
+  bool _loading = true;
+  bool _error = false;
+  String _query = '';
+  final TextEditingController _searchCtl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = false;
+    });
+    try {
+      // Sibling contract — single call site for listFilaments per picker
+      // instance.
+      final filaments = await widget.service.listFilaments();
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        if (filaments == null) {
+          _error = true;
+        } else {
+          _filaments = filaments;
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = true;
+      });
+    }
+  }
+
+  List<SpoolFilament> get _visible {
+    final all = _filaments ?? const <SpoolFilament>[];
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return all;
+    return all.where((f) {
+      final hay =
+          '${f.name} ${f.vendor?.name ?? ''} ${f.material}'.toLowerCase();
+      return hay.contains(q);
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    const physics = AlwaysScrollableScrollPhysics();
+    if (_loading) {
+      return const ListView(
+        physics: physics,
+        shrinkWrap: true,
+        children: [
+          Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        ],
+      );
+    }
+    if (_error) {
+      return ListView(
+        physics: physics,
+        shrinkWrap: true,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  // TODO(l10n): `spoolFilamentsFailed` key; hardcoded meanwhile.
+                  'Could not load filaments.',
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: theme.colorScheme.error),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  onPressed: _load,
+                  // TODO(l10n): reuse common `retry`; hardcoded meanwhile.
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+    final visible = _visible;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+          child: TextField(
+            controller: _searchCtl,
+            decoration: InputDecoration(
+              isDense: true,
+              border: const OutlineInputBorder(),
+              // TODO(l10n): `spoolSearchFilaments` key; hardcoded meanwhile.
+              hintText: 'Search filaments',
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      icon: const Icon(AppIcons.clear),
+                      onPressed: () {
+                        _searchCtl.clear();
+                        setState(() => _query = '');
+                      },
+                    ),
+            ),
+            onChanged: (v) => setState(() => _query = v),
+          ),
+        ),
+        Flexible(
+          child: visible.isEmpty
+              ? ListView(
+                  physics: physics,
+                  shrinkWrap: true,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+                      child: Text(
+                        // TODO(l10n): `spoolNoFilaments` key; hardcoded meanwhile.
+                        'No filaments found',
+                        style: theme.textTheme.bodySmall
+                            ?.copyWith(color: theme.hintColor),
+                      ),
+                    ),
+                  ],
+                )
+              : ListView.builder(
+                  physics: physics,
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  itemCount: visible.length,
+                  itemBuilder: (context, i) {
+                    final f = visible[i];
+                    final detail = [
+                      f.vendor?.name ?? '',
+                      f.material,
+                      _fmtDiameter(f.diameter),
+                    ].where((p) => p.isNotEmpty).join(' · ');
+                    return ListTile(
+                      dense: true,
+                      leading: _ColorDot(colors: f.colors),
+                      title: Text(
+                        f.name.isNotEmpty ? f.name : 'Filament',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium
+                            ?.copyWith(fontWeight: FontWeight.w500),
+                      ),
+                      subtitle: detail.isEmpty
+                          ? null
+                          : Text(detail,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall
+                                  ?.copyWith(color: theme.hintColor)),
+                      trailing: Icon(AppIcons.chevron_right,
+                          color: theme.hintColor),
+                      onTap: () => widget.onPicked(f),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Modal filament picker for the edit sheet's filament row. Returns the
+/// picked entry (or null when the user backs out). The [selected] argument
+/// is reserved for a future check-mark of the current filament; unused for
+/// now (the row itself already shows it).
+Future<SpoolFilament?> showFilamentPickerSheet(
+  BuildContext context,
+  SpoolmanService service, {
+  SpoolFilament? selected,
+}) {
+  return showModalBottomSheet<SpoolFilament>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    builder: (context) => SafeArea(
+      top: false,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 2),
+              // TODO(l10n): `spoolPickFilament` key; hardcoded meanwhile.
+              child: Text('Pick filament',
+                  style: Theme.of(context).textTheme.titleLarge),
+            ),
+            Flexible(
+              child: _FilamentPicker(
+                service: service,
+                onPicked: (f) => Navigator.pop(context, f),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 // ── Shared bits ─────────────────────────────────────────────────────────────
 
 /// Inline weight check (the sibling may name its validator differently, so the
@@ -812,6 +953,12 @@ String? _limitedError(String raw, int max) {
 /// entry carried no id (never for catalogue entries); null degrades to a form
 /// error at save time, never a throw.
 int? _filamentId(SpoolFilament f) => f.id >= 0 ? f.id : null;
+
+/// Nullable variant for the edit sheet's staged filament: null when nothing
+/// is staged or the entry carries no id, so the save path simply omits
+/// filament_id. Never throws.
+int? _filamentIdOrNull(SpoolFilament? f) =>
+    f == null ? null : _filamentId(f);
 
 // TODO(l10n): add a real `spoolDiameterMm` key once gen-l10n is available on
 // a dev machine; hardcoded English meanwhile.
